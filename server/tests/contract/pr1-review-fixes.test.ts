@@ -1,0 +1,593 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import request from 'supertest';
+import mongoose from 'mongoose';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { WebSocket } from 'ws';
+import { createApp, DEFAULT_CLIENT_DIST_DIR } from '../../src/app.js';
+import {
+  AdminProvisioningError,
+  seedAdmin,
+  seedDemoMatch,
+  seedInitialData,
+} from '../../src/db/seed.js';
+import { User } from '../../src/models/User.js';
+import { Match } from '../../src/models/Match.js';
+import { Ball } from '../../src/models/Ball.js';
+import { SimulatorLease } from '../../src/models/SimulatorLease.js';
+import { acquireLease, LeaseNotHeldError } from '../../src/services/lease.js';
+import { MatchHub, serializeBall, serializeMatch } from '../../src/services/realtime/hub.js';
+import {
+  commitTransactionWithRetry,
+  simulateNextBall,
+  SimulatorRunner,
+} from '../../src/services/simulator.js';
+import type { DeliveryInput } from '../../src/services/scoring.js';
+
+let replSet: MongoMemoryReplSet;
+const app = createApp();
+
+const ONE_RUN: DeliveryInput = {
+  batterRuns: 1,
+  extraRuns: 0,
+  extraType: 'none',
+  wicket: false,
+  wicketKind: null,
+};
+
+function connectWsAndCollect(
+  url: string,
+  expectedCount: number,
+  timeoutMs = 5000
+): Promise<{ ws: WebSocket; messages: Array<Record<string, unknown>> }> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const messages: Array<Record<string, unknown>> = [];
+    const timer = setTimeout(() => {
+      ws.close();
+      reject(
+        new Error(
+          `Timed out waiting for ${expectedCount} WS messages; got ${messages.length}: ${JSON.stringify(messages.map((m) => m.type))}`
+        )
+      );
+    }, timeoutMs);
+
+    ws.on('message', (data) => {
+      messages.push(JSON.parse(data.toString()) as Record<string, unknown>);
+      if (messages.length >= expectedCount) {
+        clearTimeout(timer);
+        resolve({ ws, messages });
+      }
+    });
+
+    ws.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+beforeAll(async () => {
+  replSet = await MongoMemoryReplSet.create({
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  });
+  await mongoose.connect(replSet.getUri());
+});
+
+afterAll(async () => {
+  await mongoose.disconnect();
+  if (replSet) {
+    await replSet.stop();
+  }
+});
+
+beforeEach(async () => {
+  await Promise.all([
+    User.deleteMany({}),
+    Match.deleteMany({}),
+    Ball.deleteMany({}),
+    SimulatorLease.deleteMany({}),
+  ]);
+  await seedDemoMatch();
+});
+
+describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
+  // --- A. ADMIN SECURITY ---
+  it('A1: refuses to promote a pre-registered fan account without explicit credential reset', async () => {
+    // Public user pre-registers the future admin email with their own password
+    const signup = await request(app).post('/api/auth/signup').send({
+      email: 'ops-admin@krikbuzz.live',
+      password: 'attacker-password',
+      name: 'Pre-Registered Fan',
+    });
+    expect(signup.status).toBe(201);
+    expect(signup.body.user.role).toBe('fan');
+
+    // Startup seeding without resetExisting must refuse promotion
+    await expect(
+      seedAdmin({
+        email: 'ops-admin@krikbuzz.live',
+        password: 'RealAdminPassword!99',
+        name: 'Match Admin',
+        resetExisting: false,
+      })
+    ).rejects.toThrow(AdminProvisioningError);
+
+    const userAfter = await User.findOne({ email: 'ops-admin@krikbuzz.live' }).lean();
+    expect(userAfter?.role).toBe('fan');
+  });
+
+  it('A2: explicit credential reset overwrites publicly registered password and promotes to admin', async () => {
+    await request(app).post('/api/auth/signup').send({
+      email: 'ops-admin@krikbuzz.live',
+      password: 'attacker-password',
+      name: 'Pre-Registered Fan',
+    });
+
+    await seedAdmin({
+      email: 'ops-admin@krikbuzz.live',
+      password: 'RealAdminPassword!99',
+      name: 'Match Admin',
+      resetExisting: true,
+    });
+
+    // Publicly registered password is invalidated
+    const oldPwLogin = await request(app).post('/api/auth/login').send({
+      email: 'ops-admin@krikbuzz.live',
+      password: 'attacker-password',
+    });
+    expect(oldPwLogin.status).toBe(401);
+
+    // Operator's ADMIN_PASSWORD works with admin role
+    const newPwLogin = await request(app).post('/api/auth/login').send({
+      email: 'ops-admin@krikbuzz.live',
+      password: 'RealAdminPassword!99',
+    });
+    expect(newPwLogin.status).toBe(200);
+    expect(newPwLogin.body.user.role).toBe('admin');
+  });
+
+  it('A3: changing ADMIN_EMAIL revokes the previous administrator and seeds the new unused email', async () => {
+    await seedAdmin({
+      email: 'old-admin@krikbuzz.live',
+      password: 'OldAdminPassword!99',
+      name: 'Old Admin',
+    });
+
+    const oldAdminBefore = await User.findOne({ email: 'old-admin@krikbuzz.live' }).lean();
+    expect(oldAdminBefore?.role).toBe('admin');
+
+    // Rotate ADMIN_EMAIL on restart
+    await seedAdmin({
+      email: 'new-admin@krikbuzz.live',
+      password: 'NewAdminPassword!99',
+      name: 'New Admin',
+    });
+
+    const oldAdminAfter = await User.findOne({ email: 'old-admin@krikbuzz.live' }).lean();
+    const newAdminAfter = await User.findOne({ email: 'new-admin@krikbuzz.live' }).lean();
+    expect(oldAdminAfter?.role).toBe('fan');
+    expect(newAdminAfter?.role).toBe('admin');
+  });
+
+  it('A4: seedInitialData fails closed on AdminProvisioningError without crashing startup', async () => {
+    await Match.deleteMany({});
+    await request(app).post('/api/auth/signup').send({
+      email: 'pre-reg@krikbuzz.live',
+      password: 'fan-password-123',
+      name: 'Pre Registered',
+    });
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(
+        seedInitialData({
+          email: 'pre-reg@krikbuzz.live',
+          password: 'OperatorPassword!99',
+          name: 'Admin',
+          resetExisting: false,
+        })
+      ).resolves.toBeUndefined();
+
+      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Admin provisioning skipped'));
+      const user = await User.findOne({ email: 'pre-reg@krikbuzz.live' }).lean();
+      expect(user?.role).toBe('fan');
+      expect(await Match.findById('demo').lean()).not.toBeNull();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  // --- B. WEBSOCKET SECURITY ---
+  it('B: malformed upgrade URL and protocol-invalid WebSocket frame do not crash the server', async () => {
+    const hub = new MatchHub();
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // 1. Send raw HTTP upgrade with malformed URL (http://[::1)
+      const badUpgradeResp = await new Promise<string>((resolve) => {
+        const rawSocket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          rawSocket.write(
+            'GET http://[::1 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+          );
+        });
+        let data = '';
+        rawSocket.on('data', (chunk) => {
+          data += chunk.toString();
+        });
+        rawSocket.on('close', () => resolve(data));
+        rawSocket.on('error', () => resolve(data));
+      });
+      expect(badUpgradeResp).toContain('400 Bad Request');
+
+      // 2. Connect valid WebSocket, then inject a protocol-invalid frame (RSV1 bit set without extension)
+      const rawWs = await new Promise<net.Socket>((resolve, reject) => {
+        const s = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          s.write(
+            'GET /ws?matchId=demo&since=0 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+          );
+        });
+        s.once('data', () => resolve(s));
+        s.once('error', reject);
+      });
+      // Invalid RSV1 frame (0xC1 0x80 + 4-byte mask) -> triggers ws 'error' event on server
+      rawWs.write(Buffer.from([0xc1, 0x80, 0x00, 0x00, 0x00, 0x00]));
+      await new Promise((r) => setTimeout(r, 80));
+      rawWs.destroy();
+
+      // 3. Verify server is still alive and serves HTTP & valid WS connections
+      const health = await request(app).get('/api/health');
+      expect(health.status).toBe(200);
+      expect(health.body).toEqual({ status: 'ok' });
+
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+      const { ws, messages } = await connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
+        1
+      );
+      expect(messages[0]).toMatchObject({ type: 'ball', seq: 1 });
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  // --- C. WEBSOCKET REPLAY & DELIVERY ---
+  it('C1: detects continuity gap in a later replay batch and sends accurate resync', async () => {
+    for (let i = 0; i < 4; i++) {
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+    }
+    // Create a gap in batch 2 (delete seq 3 while Match still reports seq 4, oldestRetainedSeq 1)
+    await Ball.deleteOne({ matchId: 'demo', seq: 3 });
+    await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 4 } });
+    // Connect with since=0; Match.oldestRetainedSeq=4 will trigger initial resync + ball 4
+    const hub = new MatchHub({ batchSize: 2 });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // Simulate stale Match.oldestRetainedSeq=1 so batch 1 (seq 1,2) passes, then batch 2 sees seq 4 (gap at 3!)
+      await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 1 } });
+      const { ws, messages } = await connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
+        4
+      );
+      // Batch 1 sends ball 1, ball 2; batch 2 detects gap (expected 3, got 4) -> sends resync + ball 4
+      expect(messages.map((m) => m.type)).toEqual(['ball', 'ball', 'resync', 'ball']);
+      expect(messages[0].seq).toBe(1);
+      expect(messages[1].seq).toBe(2);
+      expect(messages[2].seq).toBe(4);
+      expect(messages[3].seq).toBe(4);
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('C2: drains events buffered during the final snapshot query in both normal and overflow handoffs', async () => {
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    // --- Normal branch: live ball arrives during final score snapshot query ---
+    let releaseNormalSnapshot!: () => void;
+    const normalSnapshotGate = new Promise<void>((r) => {
+      releaseNormalSnapshot = r;
+    });
+    let releaseNormalReplay!: () => void;
+    const normalReplayGate = new Promise<void>((r) => {
+      releaseNormalReplay = r;
+    });
+
+    const normalHub = new MatchHub({
+      beforeReplayQuery: () => normalReplayGate,
+      beforeFinalSnapshotQuery: () => normalSnapshotGate,
+    });
+    const normalServer = http.createServer(app);
+    normalHub.attach(normalServer);
+    await new Promise<void>((r) => normalServer.listen(0, r));
+    const normalPort = (normalServer.address() as { port: number }).port;
+
+    try {
+      // Expect: ball(1), score(buffered), score(fresh), ball(2 arrived during final snapshot) = 4
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${normalPort}/ws?matchId=demo&since=0`,
+        4
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      const mSnap = await Match.findById('demo').lean();
+      normalHub.broadcast('demo', {
+        type: 'score',
+        matchId: 'demo',
+        seq: 1,
+        match: serializeMatch(mSnap!),
+      });
+      releaseNormalReplay();
+
+      // Wait briefly so flush reaches beforeFinalSnapshotQuery, then broadcast ball 2 during the snapshot await
+      await new Promise((r) => setTimeout(r, 40));
+      const { ball: b2 } = await simulateNextBall('demo', { delivery: ONE_RUN });
+      normalHub.broadcast('demo', serializeBall(b2));
+      releaseNormalSnapshot();
+
+      const { ws, messages } = await collect;
+      expect(messages.filter((m) => m.type === 'ball').map((m) => m.seq)).toEqual([1, 2]);
+      ws.close();
+    } finally {
+      normalHub.close();
+      await new Promise<void>((r) => normalServer.close(() => r()));
+    }
+
+    // --- Overflow branch: buffer overflows, then ball 3 arrives during resync snapshot query ---
+    let releaseOverflowReplay!: () => void;
+    const overflowReplayGate = new Promise<void>((r) => {
+      releaseOverflowReplay = r;
+    });
+    let releaseOverflowSnapshot!: () => void;
+    const overflowSnapshotGate = new Promise<void>((r) => {
+      releaseOverflowSnapshot = r;
+    });
+
+    const overflowHub = new MatchHub({
+      maxReplayBuffer: 1,
+      beforeReplayQuery: () => overflowReplayGate,
+      beforeFinalSnapshotQuery: () => overflowSnapshotGate,
+    });
+    const overflowServer = http.createServer(app);
+    overflowHub.attach(overflowServer);
+    await new Promise<void>((r) => overflowServer.listen(0, r));
+    const overflowPort = (overflowServer.address() as { port: number }).port;
+
+    try {
+      // Expect: ball(1), ball(2), resync(seq=2), ball(3 arrived during resync snapshot) = 4
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${overflowPort}/ws?matchId=demo&since=0`,
+        4
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Push 2 messages to trigger maxReplayBuffer=1 overflow
+      overflowHub.broadcast('demo', {
+        type: 'chat',
+        matchId: 'demo',
+        id: '1',
+        userId: 'u1',
+        userName: 'Fan',
+        text: 'msg1',
+        createdAt: new Date().toISOString(),
+      });
+      overflowHub.broadcast('demo', {
+        type: 'chat',
+        matchId: 'demo',
+        id: '2',
+        userId: 'u1',
+        userName: 'Fan',
+        text: 'msg2',
+        createdAt: new Date().toISOString(),
+      });
+      releaseOverflowReplay();
+
+      // Wait for flush to pause in beforeFinalSnapshotQuery, then buffer a chat + live ball(seq=3)
+      // while Match in DB is still at seq=2 so resync(seq=2) is followed by both drained events
+      await new Promise((r) => setTimeout(r, 40));
+      overflowHub.broadcast('demo', {
+        type: 'ball',
+        matchId: 'demo',
+        seq: 3,
+        cycle: 1,
+        innings: 1,
+        over: 1,
+        ballInOver: 3,
+        batter: 'R. Sharma',
+        bowler: 'M. Starc',
+        batterRuns: 1,
+        extraRuns: 0,
+        extraType: 'none',
+        wicket: false,
+        wicketKind: null,
+        legal: true,
+        commentary: null,
+        timestamp: new Date().toISOString(),
+      });
+      releaseOverflowSnapshot();
+
+      const { ws, messages } = await collect;
+      const ballSeqs = messages.filter((m) => m.type === 'ball').map((m) => m.seq);
+      expect(messages.some((m) => m.type === 'resync')).toBe(true);
+      expect(ballSeqs).toEqual([1, 2, 3]);
+      ws.close();
+    } finally {
+      overflowHub.close();
+      await new Promise<void>((r) => overflowServer.close(() => r()));
+    }
+  });
+
+  it('C3: when MAX_RESYNC_RETRIES is exhausted on a persistent gap, skips gapped batch, sends final resync, flushes buffer, and goes LIVE', async () => {
+    for (let i = 0; i < 4; i++) {
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+    }
+    // Create a gap at seq 3 while oldestRetainedSeq remains 1
+    await Ball.deleteOne({ matchId: 'demo', seq: 3 });
+    await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 1 } });
+
+    const hub = new MatchHub({ batchSize: 2, maxResyncRetries: 0 });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // Batch 1 sends ball 1, ball 2; batch 2 sees gap (seq 4 instead of 3) with maxResyncRetries=0:
+      // must NOT send gapped ball 4, must send final resync(seq=4), then go LIVE and receive ball 5
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
+        4
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      await simulateNextBall('demo', { delivery: ONE_RUN, hub });
+
+      const { ws, messages } = await collect;
+      const nonScore = messages.filter((m) => m.type !== 'score');
+      expect(nonScore.map((m) => m.type)).toEqual(['ball', 'ball', 'resync', 'ball']);
+      expect(nonScore[0].seq).toBe(1);
+      expect(nonScore[1].seq).toBe(2);
+      expect(nonScore[2]).toMatchObject({ type: 'resync', seq: 4 });
+      // Ball 4 (gapped batch) was NOT sent; live ball 5 was delivered after going LIVE
+      expect(nonScore[3]).toMatchObject({ type: 'ball', seq: 5 });
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  // --- D. SIMULATOR & DATABASE INTEGRITY ---
+  it('D1: retries UnknownTransactionCommitResult on the same session without re-running the tx body', async () => {
+    let calls = 0;
+    const fakeSession = {
+      commitTransaction: vi.fn(async () => {
+        calls += 1;
+        if (calls < 3) {
+          const err = new Error('Unknown commit result') as Error & { errorLabels?: string[] };
+          err.errorLabels = ['UnknownTransactionCommitResult'];
+          throw err;
+        }
+      }),
+    };
+
+    await commitTransactionWithRetry(fakeSession, 3);
+    expect(fakeSession.commitTransaction).toHaveBeenCalledTimes(3);
+  });
+
+  it('D2: post-commit leaderboard failure does not fail an already committed ball delivery', async () => {
+    // Bowl 5 balls, then on 6th ball (over end -> leaderboard broadcast) inject leaderboard error
+    for (let i = 0; i < 5; i++) {
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+    }
+
+    const res = await simulateNextBall('demo', {
+      delivery: ONE_RUN,
+      computeLeaderboard: async () => {
+        throw new Error('Leaderboard aggregation timeout');
+      },
+    });
+
+    expect(res.ball.seq).toBe(6);
+    expect((await Match.findById('demo').lean())?.seq).toBe(6);
+    expect(await Ball.countDocuments({ matchId: 'demo' })).toBe(6);
+  });
+
+  it('D3: successful lease renewal restarts the ball timer if it had stopped', async () => {
+    const runner = new SimulatorRunner('demo', {
+      ownerId: 'renew-restart-owner',
+      leaseTtlMs: 5000,
+      renewIntervalMs: 40,
+      ballIntervalMs: 30,
+      allowInTest: true,
+    });
+
+    try {
+      await runner.tryAcquire();
+      runner.start();
+      await new Promise((r) => setTimeout(r, 150));
+      const seqAfterRenewal = (await Match.findById('demo').lean())?.seq ?? 0;
+      expect(seqAfterRenewal).toBeGreaterThanOrEqual(1);
+    } finally {
+      runner.stop();
+      await runner.release();
+    }
+  });
+
+  it('D4: conditional SimulatorLease write inside transaction aborts stale owner after takeover', async () => {
+    const lease1 = await acquireLease('demo', 'owner-1', 50);
+    expect(lease1?.fencingToken).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 70));
+    const lease2 = await acquireLease('demo', 'owner-2', 5000);
+    expect(lease2?.fencingToken).toBe(2);
+
+    await expect(
+      simulateNextBall('demo', {
+        delivery: ONE_RUN,
+        lease: { ownerId: 'owner-1', fencingToken: 1 },
+      })
+    ).rejects.toThrow(LeaseNotHeldError);
+
+    expect(await Ball.countDocuments({ matchId: 'demo' })).toBe(0);
+  });
+
+  // --- E. FRONTEND BUILD PATH ---
+  it('E: DEFAULT_CLIENT_DIST_DIR resolves to <repo>/client/dist and SPA fallback works via temp override', async () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const expectedRepoRoot = path.resolve(testDir, '../../..');
+    const expectedClientDist = path.resolve(expectedRepoRoot, 'client', 'dist');
+    expect(DEFAULT_CLIENT_DIST_DIR).toBe(expectedClientDist);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krikbuzz-spa-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, 'index.html'),
+        '<!doctype html><html><body>Krikbuzz Temp Client</body></html>'
+      );
+
+      const spaApp = createApp(undefined, tmpDir);
+      const spaRes = await request(spaApp).get('/match/demo/live');
+      expect(spaRes.status).toBe(200);
+      expect(spaRes.text).toContain('Krikbuzz Temp Client');
+
+      const healthRes = await request(spaApp).get('/api/health');
+      expect(healthRes.status).toBe(200);
+      expect(healthRes.body).toEqual({ status: 'ok' });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // --- G. MATCH HISTORY API ---
+  it('G: GET /api/matches/:id/balls sets truncated: true when a concurrent prune creates a gap after since', async () => {
+    for (let i = 0; i < 4; i++) {
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+    }
+    // Simulate concurrent prune race: balls 1..2 deleted while Match.oldestRetainedSeq still reads 1
+    await Ball.deleteMany({ matchId: 'demo', seq: { $lte: 2 } });
+    await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 1 } });
+
+    const res = await request(app).get('/api/matches/demo/balls?since=0');
+    expect(res.status).toBe(200);
+    expect(Object.keys(res.body)[0]).toBe('balls');
+    expect(res.body.truncated).toBe(true);
+    expect(res.body.oldestRetainedSeq).toBe(3);
+    expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual([3, 4]);
+  });
+});

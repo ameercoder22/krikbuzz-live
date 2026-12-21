@@ -37,11 +37,19 @@ beforeEach(async () => {
 
 describe('Milestone 1: Env, Health, Auth & Roles, Matches', () => {
   it('defaults BALL_RETENTION_HOURS to 1 and validates env', () => {
-    expect(env.BALL_RETENTION_HOURS).toBe(1);
+    const defaults = loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test' });
+    expect(defaults.BALL_RETENTION_HOURS).toBe(1);
+    expect(defaults.JWT_EXPIRES_IN).toBe('7d');
     expect(() => loadEnv({})).toThrow(/MONGO_URI is required/);
-    expect(() => loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_SECRET: 'short' })).toThrow(
-      /JWT_SECRET/
-    );
+    expect(() =>
+      loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_SECRET: 'short' })
+    ).toThrow(/JWT_SECRET/);
+    expect(() =>
+      loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_EXPIRES_IN: 'not-a-duration' })
+    ).toThrow(/JWT_EXPIRES_IN/);
+    expect(() =>
+      loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_EXPIRES_IN: '0d' })
+    ).toThrow(/JWT_EXPIRES_IN/);
   });
 
   it('GET /api/health returns { status: "ok" }', async () => {

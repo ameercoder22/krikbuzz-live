@@ -1,7 +1,10 @@
 /**
  * Standalone WebSocket smoke test for Krikbuzz Live.
- * Verifies initial replay + 5 live ball deliveries on /ws?matchId=demo&since=0,
- * followed by a reconnect replay test from an older seq with strict ordering and no duplicates.
+ * Verifies:
+ *  1. Initial connect (since=0): complete contiguous expected replay interval
+ *     (accounting for resync responses if history was pruned) + 5 new live balls.
+ *  2. Reconnect (older since): complete contiguous replay of missed balls
+ *     with zero gaps and zero duplicates + 2 new live balls.
  *
  * Usage: node scripts/test-websocket.mjs
  */
@@ -12,7 +15,7 @@ const BASE_WS = process.env.TEST_WS_URL ?? 'ws://localhost:3000/ws';
 const MATCH_ID = process.env.TEST_MATCH_ID ?? 'demo';
 const TIMEOUT_MS = 30_000;
 
-async function fetchCurrentSeq() {
+async function fetchMatchMeta() {
   const res = await fetch(`${BASE_HTTP}/api/matches`);
   if (!res.ok) {
     throw new Error(`GET /api/matches failed with HTTP ${res.status}`);
@@ -22,26 +25,47 @@ async function fetchCurrentSeq() {
   if (!match) {
     throw new Error(`Match "${MATCH_ID}" not found in GET /api/matches`);
   }
-  return match.seq;
+  return {
+    seq: match.seq,
+    oldestRetainedSeq: match.oldestRetainedSeq ?? 1,
+  };
 }
 
-function runSession({ label, since, initialSeq, targetLiveCount }) {
+function runSession({ label, since, initialMeta, targetLiveCount }) {
   return new Promise((resolve, reject) => {
     const url = `${BASE_WS}?matchId=${encodeURIComponent(MATCH_ID)}&since=${since}`;
     console.log(`\n=== ${label} ===`);
-    console.log(`Connecting to ${url} (server seq at connect: ${initialSeq})`);
+    console.log(
+      `Connecting to ${url} (server seq=${initialMeta.seq}, oldestRetainedSeq=${initialMeta.oldestRetainedSeq})`
+    );
 
     const ws = new WebSocket(url);
     const seenSeqs = new Set();
+    let expectedReplayStart =
+      since < initialMeta.oldestRetainedSeq - 1
+        ? initialMeta.oldestRetainedSeq
+        : since + 1;
+    let expectedReplayEnd = initialMeta.seq;
+    let sawResync = false;
     let prevSeq = null;
     let replayedCount = 0;
     let liveCount = 0;
     let sampleBallPayload = null;
     let sampleScorePayload = null;
 
+    const fail = (message) => {
+      clearTimeout(timer);
+      ws.close();
+      reject(new Error(`${label}: ${message}`));
+    };
+
     const timer = setTimeout(() => {
       ws.terminate();
-      reject(new Error(`${label}: Timed out after ${TIMEOUT_MS}ms waiting for ${targetLiveCount} live events`));
+      reject(
+        new Error(
+          `${label}: Timed out after ${TIMEOUT_MS}ms waiting for ${targetLiveCount} live events`
+        )
+      );
     }, TIMEOUT_MS);
 
     ws.on('error', (err) => {
@@ -53,7 +77,16 @@ function runSession({ label, since, initialSeq, targetLiveCount }) {
       const msg = JSON.parse(raw.toString());
 
       if (msg.type === 'resync') {
-        console.log(`[RESYNC] server seq=${msg.seq}, status=${msg.match?.status}`);
+        sawResync = true;
+        if (typeof msg.match?.oldestRetainedSeq === 'number') {
+          expectedReplayStart = msg.match.oldestRetainedSeq;
+        }
+        if (typeof msg.seq === 'number') {
+          expectedReplayEnd = msg.seq;
+        }
+        console.log(
+          `[RESYNC] server seq=${msg.seq}, oldestRetainedSeq=${expectedReplayStart}, status=${msg.match?.status}`
+        );
         return;
       }
 
@@ -78,23 +111,26 @@ function runSession({ label, since, initialSeq, targetLiveCount }) {
       }
 
       if (seenSeqs.has(msg.seq)) {
-        clearTimeout(timer);
-        ws.close();
-        reject(new Error(`${label}: Duplicate seq ${msg.seq} received`));
+        fail(`Duplicate seq ${msg.seq} received`);
         return;
       }
       seenSeqs.add(msg.seq);
 
-      if (prevSeq !== null && msg.seq <= prevSeq) {
-        clearTimeout(timer);
-        ws.close();
-        reject(new Error(`${label}: Non-increasing seq ${msg.seq} after ${prevSeq}`));
+      if (prevSeq === null) {
+        if (msg.seq !== expectedReplayStart) {
+          fail(
+            `Expected first ball seq=${expectedReplayStart} (since=${since}, resync=${sawResync}), got seq=${msg.seq}`
+          );
+          return;
+        }
+      } else if (msg.seq !== prevSeq + 1) {
+        fail(`Gap or out-of-order seq: expected ${prevSeq + 1}, got ${msg.seq}`);
         return;
       }
       prevSeq = msg.seq;
 
       const totalRuns = (msg.batterRuns ?? 0) + (msg.extraRuns ?? 0);
-      const isLive = msg.seq > initialSeq;
+      const isLive = msg.seq > expectedReplayEnd;
       if (isLive) {
         liveCount += 1;
       } else {
@@ -106,12 +142,23 @@ function runSession({ label, since, initialSeq, targetLiveCount }) {
       );
 
       if (liveCount >= targetLiveCount) {
+        // Verify complete expected replay interval [expectedReplayStart .. expectedReplayEnd]
+        for (let s = expectedReplayStart; s <= expectedReplayEnd; s++) {
+          if (!seenSeqs.has(s)) {
+            fail(`Missing seq ${s} in expected replay interval [${expectedReplayStart}..${expectedReplayEnd}]`);
+            return;
+          }
+        }
+
         clearTimeout(timer);
         ws.close(1000, 'Test complete');
         resolve({
           replayedCount,
           liveCount,
           lastSeq: prevSeq,
+          expectedReplayStart,
+          expectedReplayEnd,
+          sawResync,
           sampleBallPayload,
           sampleScorePayload,
         });
@@ -132,29 +179,33 @@ function runSession({ label, since, initialSeq, targetLiveCount }) {
 }
 
 async function main() {
-  const initialSeq = await fetchCurrentSeq();
+  const initialMeta = await fetchMatchMeta();
 
-  // 1. Connect with since=0, replay retained history, and wait for 5 new live events
+  // 1. Connect with since=0, replay complete retained interval, and wait for 5 new live events
   const firstRun = await runSession({
     label: 'Test 1: Initial connect (since=0) + 5 live balls',
     since: 0,
-    initialSeq,
+    initialMeta,
     targetLiveCount: 5,
   });
 
-  // 2. Reconnect with an older since to verify missed-event replay + transition to live
+  // 2. Reconnect with an older since to verify complete missed-event replay + transition to live
   const reconnectSince = Math.max(0, firstRun.lastSeq - 4);
-  const currentSeqBeforeReconnect = await fetchCurrentSeq();
+  const reconnectMeta = await fetchMatchMeta();
   const secondRun = await runSession({
     label: `Test 2: Reconnect replay (since=${reconnectSince}) + 2 live balls`,
     since: reconnectSince,
-    initialSeq: currentSeqBeforeReconnect,
+    initialMeta: reconnectMeta,
     targetLiveCount: 2,
   });
 
   console.log('\n=== Verification Summary ===');
-  console.log(`Test 1: replayed=${firstRun.replayedCount}, live=${firstRun.liveCount}, lastSeq=${firstRun.lastSeq}`);
-  console.log(`Test 2: replayed=${secondRun.replayedCount}, live=${secondRun.liveCount}, lastSeq=${secondRun.lastSeq}`);
+  console.log(
+    `Test 1: interval=[${firstRun.expectedReplayStart}..${firstRun.expectedReplayEnd}] replayed=${firstRun.replayedCount}, live=${firstRun.liveCount}, resync=${firstRun.sawResync}, lastSeq=${firstRun.lastSeq}`
+  );
+  console.log(
+    `Test 2: interval=[${secondRun.expectedReplayStart}..${secondRun.expectedReplayEnd}] replayed=${secondRun.replayedCount}, live=${secondRun.liveCount}, resync=${secondRun.sawResync}, lastSeq=${secondRun.lastSeq}`
+  );
   console.log('\nSample ball payload keys:', Object.keys(firstRun.sampleBallPayload));
   console.log('Sample ball payload:', JSON.stringify(firstRun.sampleBallPayload, null, 2));
   if (firstRun.sampleScorePayload) {
