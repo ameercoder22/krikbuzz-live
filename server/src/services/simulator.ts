@@ -25,17 +25,40 @@ import {
 import { matchHub, serializeBall, serializeMatch, type MatchHub } from './realtime/hub.js';
 
 const MAX_TX_RETRIES = 3;
+const MAX_COMMIT_RETRIES = 3;
 
 function isTransientTxError(err: unknown): boolean {
   const e = err as { code?: number; errorLabels?: string[] };
   if (e?.code === 112) return true; // WriteConflict
   if (Array.isArray(e?.errorLabels)) {
-    return (
-      e.errorLabels.includes('TransientTransactionError') ||
-      e.errorLabels.includes('UnknownTransactionCommitResult')
-    );
+    return e.errorLabels.includes('TransientTransactionError');
   }
   return false;
+}
+
+function isUnknownCommitResult(err: unknown): boolean {
+  const e = err as { errorLabels?: string[] };
+  return Array.isArray(e?.errorLabels) && e.errorLabels.includes('UnknownTransactionCommitResult');
+}
+
+export async function commitTransactionWithRetry(
+  session: Pick<mongoose.ClientSession, 'commitTransaction'>,
+  maxCommitRetries = MAX_COMMIT_RETRIES
+): Promise<void> {
+  let attempt = 0;
+  while (true) {
+    try {
+      await session.commitTransaction();
+      return;
+    } catch (err) {
+      attempt += 1;
+      if (isUnknownCommitResult(err) && attempt <= maxCommitRetries) {
+        await new Promise((r) => setTimeout(r, 20 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 /**
@@ -131,6 +154,10 @@ export interface SimulateBallOptions {
   maxRetries?: number;
   lease?: Pick<LeaseInfo, 'ownerId' | 'fencingToken'>;
   injectAfterBallInsert?: () => Promise<void>;
+  computeLeaderboard?: (
+    matchId: string,
+    cycle: number
+  ) => Promise<Array<{ userId: string; name: string; points: number }>>;
 }
 
 /**
@@ -156,17 +183,25 @@ export async function executeBallTransaction(
     try {
       session.startTransaction();
 
-      // Fencing check inside the transaction when a lease is enforced
+      // Conditional write on SimulatorLease inside the transaction so MongoDB
+      // write-locks the lease document and prevents a stale owner from committing after takeover
       if (options.lease) {
-        const activeLease = await SimulatorLease.findById(matchId).session(session);
-        const now = Date.now();
-        if (
-          !activeLease ||
-          activeLease.ownerId !== options.lease.ownerId ||
-          activeLease.fencingToken !== options.lease.fencingToken ||
-          activeLease.expiresAt.getTime() <= now
-        ) {
-          throw new LeaseNotHeldError(matchId, 'Lease expired or superseded by a newer fencing token');
+        const now = new Date();
+        const verifiedLease = await SimulatorLease.findOneAndUpdate(
+          {
+            _id: matchId,
+            ownerId: options.lease.ownerId,
+            fencingToken: options.lease.fencingToken,
+            expiresAt: { $gt: now },
+          },
+          { $set: { updatedAt: now } },
+          { session, new: true }
+        );
+        if (!verifiedLease) {
+          throw new LeaseNotHeldError(
+            matchId,
+            'Lease expired or superseded by a newer fencing token'
+          );
         }
       }
 
@@ -241,7 +276,7 @@ export async function executeBallTransaction(
         );
       }
 
-      await session.commitTransaction();
+      await commitTransactionWithRetry(session);
       savedBall = createdBall;
       updatedMatch = nextMatch;
       break;
@@ -274,13 +309,19 @@ export async function executeBallTransaction(
   });
 
   if (overEndedCycle !== null) {
-    const entries = await computeCycleLeaderboard(matchId, overEndedCycle);
-    hub.broadcast(matchId, {
-      type: 'leaderboard',
-      matchId,
-      cycle: overEndedCycle,
-      entries,
-    });
+    try {
+      const computeFn = options.computeLeaderboard ?? computeCycleLeaderboard;
+      const entries = await computeFn(matchId, overEndedCycle);
+      hub.broadcast(matchId, {
+        type: 'leaderboard',
+        matchId,
+        cycle: overEndedCycle,
+        entries,
+      });
+    } catch (err) {
+      // Ball delivery is already durably committed; isolate post-commit leaderboard errors
+      console.error('Post-commit leaderboard refresh/broadcast error:', err);
+    }
   }
 
   return { ball: savedBall, match: updatedMatch };
@@ -487,7 +528,9 @@ export class SimulatorRunner {
         try {
           if (this.currentLease) {
             const renewed = await this.tryRenew();
-            if (!renewed) {
+            if (renewed) {
+              this.ensureBallTimerRunning();
+            } else {
               console.warn(`Simulator lease lost for match ${this.matchId}; pausing ticks`);
             }
           } else {
