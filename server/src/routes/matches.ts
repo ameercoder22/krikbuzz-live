@@ -38,11 +38,21 @@ matchesRouter.get('/:id/balls', async (req, res, next) => {
 
     const serializedBalls = balls.map(serializeBall);
 
-    if (since < match.oldestRetainedSeq - 1) {
+    const hasGapAfterSince =
+      (balls.length > 0 && balls[0].seq > since + 1) ||
+      (balls.length === 0 && match.seq > since);
+    const truncated = since < match.oldestRetainedSeq - 1 || hasGapAfterSince;
+
+    if (truncated) {
+      const effectiveOldestRetainedSeq =
+        balls.length > 0
+          ? Math.max(match.oldestRetainedSeq, balls[0].seq)
+          : Math.max(match.oldestRetainedSeq, match.seq + 1);
+
       res.json({
         balls: serializedBalls,
         truncated: true,
-        oldestRetainedSeq: match.oldestRetainedSeq,
+        oldestRetainedSeq: effectiveOldestRetainedSeq,
       });
       return;
     }

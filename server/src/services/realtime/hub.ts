@@ -8,6 +8,7 @@ export const REPLAY_TIMEOUT_MS = 30_000;
 export const MAX_REPLAY_BUFFER = 500;
 export const MAX_LIVE_WS_BUFFER = 1024 * 1024; // 1 MB (live fan-out only)
 const HEARTBEAT_INTERVAL_MS = 25_000;
+const MAX_RESYNC_RETRIES = 3;
 
 export type ServerWsMessage =
   | {
@@ -130,7 +131,9 @@ export interface ReplayOptions {
   maxReplayBuffer?: number;
   maxLiveBuffer?: number;
   heartbeatIntervalMs?: number;
+  maxResyncRetries?: number;
   beforeReplayQuery?: () => Promise<void>;
+  beforeFinalSnapshotQuery?: () => Promise<void>;
 }
 
 export class MatchHub {
@@ -142,7 +145,9 @@ export class MatchHub {
   private readonly maxReplayBuffer: number;
   private readonly maxLiveBuffer: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly maxResyncRetries: number;
   private readonly beforeReplayQuery?: () => Promise<void>;
+  private readonly beforeFinalSnapshotQuery?: () => Promise<void>;
 
   constructor(options: ReplayOptions = {}) {
     this.batchSize = options.batchSize ?? REPLAY_BATCH_SIZE;
@@ -150,7 +155,9 @@ export class MatchHub {
     this.maxReplayBuffer = options.maxReplayBuffer ?? MAX_REPLAY_BUFFER;
     this.maxLiveBuffer = options.maxLiveBuffer ?? MAX_LIVE_WS_BUFFER;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
+    this.maxResyncRetries = options.maxResyncRetries ?? MAX_RESYNC_RETRIES;
     this.beforeReplayQuery = options.beforeReplayQuery;
+    this.beforeFinalSnapshotQuery = options.beforeFinalSnapshotQuery;
   }
 
   attach(server: HttpServer): WebSocketServer {
@@ -158,7 +165,15 @@ export class MatchHub {
     this.wss = wss;
 
     server.on('upgrade', (request, socket, head) => {
-      const url = new URL(request.url ?? '/', 'http://localhost');
+      let url: URL;
+      try {
+        url = new URL(request.url ?? '/', 'http://localhost');
+      } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
       if (url.pathname !== '/ws') {
         socket.destroy();
         return;
@@ -170,6 +185,10 @@ export class MatchHub {
     });
 
     wss.on('connection', (ws, request) => {
+      // Always attach an error handler synchronously before any async work
+      ws.on('error', (err) => {
+        console.error('WebSocket client error:', err.message);
+      });
       void this.handleConnection(ws, request.url ?? '/ws');
     });
 
@@ -254,7 +273,14 @@ export class MatchHub {
   }
 
   private async handleConnection(ws: WebSocket, rawUrl: string): Promise<void> {
-    const url = new URL(rawUrl, 'http://localhost');
+    let url: URL;
+    try {
+      url = new URL(rawUrl, 'http://localhost');
+    } catch {
+      ws.close(1008, 'Invalid WebSocket URL');
+      return;
+    }
+
     const matchId = url.searchParams.get('matchId')?.trim();
     const rawSince = url.searchParams.get('since');
 
@@ -314,6 +340,8 @@ export class MatchHub {
 
       const deadline = Date.now() + this.replayTimeoutMs;
       let cursorSeq = since;
+      let targetSeq = match.seq;
+      let resyncRetries = 0;
 
       // History unavailable (too old) or client ahead of server
       if (since < match.oldestRetainedSeq - 1 || since > match.seq) {
@@ -327,8 +355,7 @@ export class MatchHub {
         client.lastSentSeq = cursorSeq;
       }
 
-      // Batched replay of retained balls after cursorSeq
-      let isFirstBatch = true;
+      // Batched replay of retained balls after cursorSeq, checking continuity on every batch
       while (ws.readyState === WebSocket.OPEN) {
         if (Date.now() > deadline) {
           ws.close(1011, 'Replay timeout');
@@ -345,15 +372,29 @@ export class MatchHub {
           return;
         }
 
-        // Gap safety net: concurrent prune deleted balls between Match read and Ball query
-        if (isFirstBatch) {
-          isFirstBatch = false;
-          const hasGap =
-            (batch.length > 0 && batch[0].seq > cursorSeq + 1) ||
-            (batch.length === 0 && match.seq > cursorSeq);
+        // Check continuity across every batch (including after resync)
+        let hasGap = false;
+        if (batch.length === 0) {
+          if (cursorSeq < targetSeq) {
+            hasGap = true;
+          }
+        } else {
+          if (batch[0].seq > cursorSeq + 1) {
+            hasGap = true;
+          } else {
+            for (let i = 1; i < batch.length; i++) {
+              if (batch[i].seq !== batch[i - 1].seq + 1) {
+                hasGap = true;
+                break;
+              }
+            }
+          }
+        }
 
-          if (hasGap) {
-            const freshMatch = await Match.findById(matchId).lean<IMatch>();
+        if (hasGap) {
+          const freshMatch = await Match.findById(matchId).lean<IMatch>();
+          if (resyncRetries < this.maxResyncRetries) {
+            resyncRetries += 1;
             if (freshMatch && ws.readyState === WebSocket.OPEN) {
               this.sendJson(ws, {
                 type: 'resync',
@@ -361,10 +402,28 @@ export class MatchHub {
                 seq: freshMatch.seq,
                 match: serializeMatch(freshMatch),
               });
-              cursorSeq = freshMatch.oldestRetainedSeq - 1;
-              client.lastSentSeq = cursorSeq;
+              const nextStartSeq =
+                batch.length > 0
+                  ? Math.max(freshMatch.oldestRetainedSeq, batch[0].seq)
+                  : Math.max(freshMatch.oldestRetainedSeq, freshMatch.seq + 1);
+              cursorSeq = nextStartSeq - 1;
+              client.lastSentSeq = Math.max(client.lastSentSeq, cursorSeq);
+              targetSeq = freshMatch.seq;
               continue;
             }
+          } else {
+            // Resync retries exhausted while a gap persists: do not send the gapped batch.
+            // Send one final resync snapshot, align lastSentSeq, then flush buffer and go LIVE.
+            if (freshMatch && ws.readyState === WebSocket.OPEN) {
+              this.sendJson(ws, {
+                type: 'resync',
+                matchId,
+                seq: freshMatch.seq,
+                match: serializeMatch(freshMatch),
+              });
+              client.lastSentSeq = freshMatch.seq;
+            }
+            break;
           }
         }
 
@@ -374,6 +433,7 @@ export class MatchHub {
 
         for (const ball of batch) {
           if (ws.readyState !== WebSocket.OPEN) return;
+          if (ball.seq <= client.lastSentSeq) continue;
           this.sendJson(ws, serializeBall(ball));
           client.lastSentSeq = ball.seq;
           cursorSeq = ball.seq;
@@ -419,27 +479,12 @@ export class MatchHub {
     }
   }
 
-  private async flushBufferAndGoLive(client: ClientState): Promise<void> {
-    const { ws, matchId } = client;
-
-    if (client.bufferOverflowed) {
-      client.buffer = [];
-      client.bufferOverflowed = false;
-      const freshMatch = await Match.findById(matchId).lean<IMatch>();
-      if (freshMatch && ws.readyState === WebSocket.OPEN) {
-        this.sendJson(ws, {
-          type: 'resync',
-          matchId,
-          seq: freshMatch.seq,
-          match: serializeMatch(freshMatch),
-        });
-        client.lastSentSeq = freshMatch.seq;
-      }
-      client.state = 'LIVE';
-      return;
-    }
-
-    // Synchronous flush of buffered messages (no awaits during loop)
+  /**
+   * Synchronously drains client.buffer with zero awaits so no broadcast can interleave.
+   * Returns true if at least one score update was flushed.
+   */
+  private drainBufferSync(client: ClientState): boolean {
+    const { ws } = client;
     const buffer = client.buffer;
     client.buffer = [];
 
@@ -453,7 +498,7 @@ export class MatchHub {
     let hadScoreUpdate = false;
 
     for (let i = 0; i < buffer.length; i++) {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      if (ws.readyState !== WebSocket.OPEN) return hadScoreUpdate;
       const msg = buffer[i];
 
       if (msg.type === 'ball') {
@@ -491,8 +536,46 @@ export class MatchHub {
       }
     }
 
-    // Send one fresh score snapshot after flush if any score update was buffered
+    return hadScoreUpdate;
+  }
+
+  private async flushBufferAndGoLive(client: ClientState): Promise<void> {
+    const { ws, matchId } = client;
+
+    if (client.bufferOverflowed) {
+      // Clear stale overflowed buffer BEFORE querying snapshot so events arriving
+      // during the snapshot query are captured and drained before going LIVE.
+      client.buffer = [];
+      client.bufferOverflowed = false;
+
+      if (this.beforeFinalSnapshotQuery) {
+        await this.beforeFinalSnapshotQuery();
+      }
+      const freshMatch = await Match.findById(matchId).lean<IMatch>();
+      if (freshMatch && ws.readyState === WebSocket.OPEN) {
+        this.sendJson(ws, {
+          type: 'resync',
+          matchId,
+          seq: freshMatch.seq,
+          match: serializeMatch(freshMatch),
+        });
+        client.lastSentSeq = freshMatch.seq;
+      }
+
+      // Synchronously drain any events buffered during the snapshot query, then flip to LIVE
+      this.drainBufferSync(client);
+      client.state = 'LIVE';
+      return;
+    }
+
+    const hadScoreUpdate = this.drainBufferSync(client);
+
+    // Send one fresh score snapshot if any score update was buffered, then
+    // synchronously drain any new events that arrived during the snapshot query.
     if (hadScoreUpdate && ws.readyState === WebSocket.OPEN) {
+      if (this.beforeFinalSnapshotQuery) {
+        await this.beforeFinalSnapshotQuery();
+      }
       const freshMatch = await Match.findById(matchId).lean<IMatch>();
       if (freshMatch && ws.readyState === WebSocket.OPEN) {
         this.sendJson(ws, {
@@ -502,6 +585,7 @@ export class MatchHub {
           match: serializeMatch(freshMatch),
         });
       }
+      this.drainBufferSync(client);
     }
 
     client.state = 'LIVE';
