@@ -481,9 +481,10 @@ export class MatchHub {
 
   /**
    * Synchronously drains client.buffer with zero awaits so no broadcast can interleave.
+   * When minScoreSeq is provided, discards stale buffered score messages with seq <= minScoreSeq.
    * Returns true if at least one score update was flushed.
    */
-  private drainBufferSync(client: ClientState): boolean {
+  private drainBufferSync(client: ClientState, minScoreSeq?: number): boolean {
     const { ws } = client;
     const buffer = client.buffer;
     client.buffer = [];
@@ -519,6 +520,9 @@ export class MatchHub {
       }
 
       if (msg.type === 'score') {
+        if (minScoreSeq !== undefined && msg.seq <= minScoreSeq) {
+          continue;
+        }
         this.sendJson(ws, msg);
         hadScoreUpdate = true;
         continue;
@@ -562,8 +566,9 @@ export class MatchHub {
         client.lastSentSeq = freshMatch.seq;
       }
 
-      // Synchronously drain any events buffered during the snapshot query, then flip to LIVE
-      this.drainBufferSync(client);
+      // Synchronously drain any events buffered during the snapshot query, discarding
+      // stale score messages with seq <= freshMatch.seq, then flip to LIVE
+      this.drainBufferSync(client, freshMatch?.seq);
       client.state = 'LIVE';
       return;
     }
@@ -571,7 +576,8 @@ export class MatchHub {
     const hadScoreUpdate = this.drainBufferSync(client);
 
     // Send one fresh score snapshot if any score update was buffered, then
-    // synchronously drain any new events that arrived during the snapshot query.
+    // synchronously drain any new events that arrived during the snapshot query
+    // (discarding stale score messages with seq <= freshMatch.seq).
     if (hadScoreUpdate && ws.readyState === WebSocket.OPEN) {
       if (this.beforeFinalSnapshotQuery) {
         await this.beforeFinalSnapshotQuery();
@@ -585,7 +591,7 @@ export class MatchHub {
           match: serializeMatch(freshMatch),
         });
       }
-      this.drainBufferSync(client);
+      this.drainBufferSync(client, freshMatch?.seq);
     }
 
     client.state = 'LIVE';
