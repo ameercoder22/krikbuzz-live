@@ -27,6 +27,7 @@ import {
   demoSimulator,
   reconcileInsideLock,
   reconcileMatchState,
+  reconcileOnStartup,
   simulateNextBall,
   SimulatorRunner,
 } from '../../src/services/simulator.js';
@@ -826,5 +827,156 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
       runner.stop();
       await runner.release();
     }
+  });
+
+  // --- ROUND 2 CODERABBIT FIXES (1, 2, 3) ---
+  it('R2-1: reconcileOnStartup treats LeaseNotHeldError as standby loss of authority but rethrows other errors', async () => {
+    const runner = new SimulatorRunner('demo', { ownerId: 'startup-standby-owner' });
+    const clearSpy = vi.spyOn(runner, 'clearLocalLease');
+
+    // LeaseNotHeldError -> swallowed, returns false, clears local lease so startup continues in standby
+    const lostResult = await reconcileOnStartup('demo', runner, async () => {
+      throw new LeaseNotHeldError('demo', 'taken over during startup');
+    });
+    expect(lostResult).toBe(false);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(runner.getActiveLease()).toBeNull();
+
+    // Non-lease error -> still rethrown to fail startup
+    await expect(
+      reconcileOnStartup('demo', runner, async () => {
+        throw new Error('Unexpected database failure');
+      })
+    ).rejects.toThrow('Unexpected database failure');
+
+    await runner.release();
+  });
+
+  it('R2-2: unconfirmed commit verifies DB by seq and broadcasts once; if read fails, gap is delivered before next live ball', async () => {
+    const hub = new MatchHub();
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // Connect a live client expecting balls 1, 2, 3 (plus score messages -> collect 3 balls)
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+      const receivedBalls: number[] = [];
+      const threeBallsPromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`Timed out; received balls: ${JSON.stringify(receivedBalls)}`)),
+          5000
+        );
+        ws.on('message', (data) => {
+          const msg = JSON.parse(data.toString()) as { type: string; seq?: number };
+          if (msg.type === 'ball' && typeof msg.seq === 'number') {
+            receivedBalls.push(msg.seq);
+            if (receivedBalls.length >= 3) {
+              clearTimeout(timer);
+              resolve();
+            }
+          }
+        });
+      });
+      await new Promise<void>((resolve) => ws.on('open', () => resolve()));
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Path A: ball 1 commits on DB, but commit confirmation throws UnknownTransactionCommitResult ->
+      // DB lookup finds seq 1 and broadcasts it once
+      const res1 = await simulateNextBall('demo', {
+        delivery: ONE_RUN,
+        hub,
+        commitFn: async (session) => {
+          await session.commitTransaction();
+          const err = new Error('Unknown commit result') as Error & { errorLabels?: string[] };
+          err.errorLabels = ['UnknownTransactionCommitResult'];
+          throw err;
+        },
+      });
+      expect(res1.ball.seq).toBe(1);
+
+      // Path B: ball 2 commits on DB, commit throws UnknownTransactionCommitResult AND verification read fails ->
+      // hub marks a broadcast gap; ball 3 then delivers missed ball 2 before ball 3 in order
+      await expect(
+        simulateNextBall('demo', {
+          delivery: ONE_RUN,
+          hub,
+          commitFn: async (session) => {
+            await session.commitTransaction();
+            const err = new Error('Unknown commit result') as Error & { errorLabels?: string[] };
+            err.errorLabels = ['UnknownTransactionCommitResult'];
+            throw err;
+          },
+          verifyCommittedBall: async () => {
+            throw new Error('Verification read timed out');
+          },
+        })
+      ).rejects.toThrow('Unknown commit result');
+
+      expect(hub.hasBroadcastGap('demo')).toBe(true);
+
+      const res3 = await simulateNextBall('demo', { delivery: ONE_RUN, hub });
+      expect(res3.ball.seq).toBe(3);
+      expect(hub.hasBroadcastGap('demo')).toBe(false);
+
+      await threeBallsPromise;
+      expect(receivedBalls).toEqual([1, 2, 3]);
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('R2-3: tokenVersion bump on role change permanently rejects older admin JWTs even after re-promotion', async () => {
+    await seedAdmin({
+      email: 'versioned-admin@krikbuzz.live',
+      password: 'AdminPassword!99',
+      name: 'Versioned Admin',
+    });
+    await demoSimulator.tryAcquire();
+
+    const firstLogin = await request(app).post('/api/auth/login').send({
+      email: 'versioned-admin@krikbuzz.live',
+      password: 'AdminPassword!99',
+    });
+    expect(firstLogin.status).toBe(200);
+    const oldToken = firstLogin.body.token as string;
+    expect(firstLogin.body.user.tokenVersion).toBe(0);
+
+    // Demote (bumps tokenVersion 0 -> 1)
+    await seedAdmin({
+      email: 'other-admin@krikbuzz.live',
+      password: 'OtherAdminPassword!99',
+      name: 'Other Admin',
+    });
+
+    // Re-promote the original admin (bumps tokenVersion 1 -> 2)
+    await seedAdmin({
+      email: 'versioned-admin@krikbuzz.live',
+      password: 'RotatedAdminPassword!99',
+      name: 'Versioned Admin',
+      resetExisting: true,
+    });
+
+    // Old token (tokenVersion=0) must STILL be rejected with 403 even though DB role is 'admin' again
+    const staleAttempt = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${oldToken}`);
+    expect(staleAttempt.status).toBe(403);
+
+    // Fresh login (tokenVersion=2) succeeds with 200
+    const freshLogin = await request(app).post('/api/auth/login').send({
+      email: 'versioned-admin@krikbuzz.live',
+      password: 'RotatedAdminPassword!99',
+    });
+    expect(freshLogin.status).toBe(200);
+    expect(freshLogin.body.user.tokenVersion).toBe(2);
+
+    const freshAttempt = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${freshLogin.body.token as string}`);
+    expect(freshAttempt.status).toBe(200);
   });
 });
