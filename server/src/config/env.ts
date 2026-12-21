@@ -11,6 +11,17 @@ dotenv.config({ path: rootEnvPath });
 const DEV_JWT_DEFAULT = 'dev-secret-change-me-in-production-32ch';
 const DEV_ADMIN_PASSWORD_DEFAULT = 'admin123456';
 
+const JWT_EXPIRES_IN_PATTERN =
+  /^(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|y|yr|yrs|year|years)?$/i;
+
+export function isValidJwtExpiresIn(value: string): boolean {
+  const trimmed = value.trim();
+  const match = JWT_EXPIRES_IN_PATTERN.exec(trimmed);
+  if (!match) return false;
+  const num = Number(match[1]);
+  return Number.isFinite(num) && num > 0;
+}
+
 function isPlaceholderSecret(value: string): boolean {
   const lower = value.toLowerCase();
   return (
@@ -41,10 +52,22 @@ const envSchema = z.object({
     .string()
     .min(16, 'JWT_SECRET must be at least 16 characters')
     .default(DEV_JWT_DEFAULT),
-  JWT_EXPIRES_IN: z.string().min(1).default('7d'),
+  JWT_EXPIRES_IN: z
+    .string()
+    .trim()
+    .min(1)
+    .default('7d')
+    .refine(isValidJwtExpiresIn, {
+      message: 'JWT_EXPIRES_IN must be a valid positive duration (e.g. 7d, 12h, 3600)',
+    }),
   ADMIN_EMAIL: z.string().email().default('admin@krikbuzz.live'),
   ADMIN_PASSWORD: z.string().min(8).default(DEV_ADMIN_PASSWORD_DEFAULT),
   ADMIN_NAME: z.string().min(1).default('Match Admin'),
+  ADMIN_RESET_EXISTING: z
+    .enum(['true', 'false'])
+    .optional()
+    .default('false')
+    .transform((v) => v === 'true'),
   BALL_INTERVAL_MS: z.coerce.number().int().min(200).default(2500),
   INNINGS_MAX_OVERS: z.coerce.number().int().min(1).max(50).default(5),
   BALL_RETENTION_HOURS: z.coerce.number().positive().default(1),
