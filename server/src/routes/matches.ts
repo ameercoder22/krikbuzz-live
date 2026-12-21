@@ -2,7 +2,8 @@ import { Router } from 'express';
 import { Match, type IMatch } from '../models/Match.js';
 import { Ball, type IBall } from '../models/Ball.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
-import { simulateNextBall } from '../services/simulator.js';
+import { LeaseNotHeldError } from '../services/lease.js';
+import { demoSimulator, simulateNextBall } from '../services/simulator.js';
 import { serializeBall, serializeMatch } from '../services/realtime/hub.js';
 
 export const matchesRouter = Router();
@@ -65,12 +66,24 @@ matchesRouter.post(
         return;
       }
 
-      const { ball, match } = await simulateNextBall(matchId);
+      const lease = matchId === demoSimulator.matchId ? demoSimulator.getActiveLease() : null;
+      if (!lease) {
+        res.status(409).json({ error: 'This instance does not hold the active simulator lease' });
+        return;
+      }
+
+      const { ball, match } = await simulateNextBall(matchId, {
+        lease: { ownerId: lease.ownerId, fencingToken: lease.fencingToken },
+      });
       res.json({
         ball: serializeBall(ball),
         match: serializeMatch(match),
       });
     } catch (err) {
+      if (err instanceof LeaseNotHeldError) {
+        res.status(409).json({ error: 'This instance does not hold the active simulator lease' });
+        return;
+      }
       next(err);
     }
   }

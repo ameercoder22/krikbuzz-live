@@ -1,9 +1,20 @@
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { Match, type IMatch } from '../models/Match.js';
 import { Ball, type IBall } from '../models/Ball.js';
 import { Prediction } from '../models/Prediction.js';
+import { SimulatorLease } from '../models/SimulatorLease.js';
 import { withMatchLock } from './lock.js';
+import {
+  acquireLease,
+  DEFAULT_LEASE_RENEW_MS,
+  DEFAULT_LEASE_TTL_MS,
+  LeaseNotHeldError,
+  releaseLease,
+  renewLease,
+  type LeaseInfo,
+} from './lease.js';
 import {
   applyDelivery,
   computePredictionPoints,
@@ -118,6 +129,7 @@ export interface SimulateBallOptions {
   maxOvers?: number;
   hub?: MatchHub;
   maxRetries?: number;
+  lease?: Pick<LeaseInfo, 'ownerId' | 'fencingToken'>;
   injectAfterBallInsert?: () => Promise<void>;
 }
 
@@ -143,6 +155,20 @@ export async function executeBallTransaction(
     const session = await mongoose.startSession();
     try {
       session.startTransaction();
+
+      // Fencing check inside the transaction when a lease is enforced
+      if (options.lease) {
+        const activeLease = await SimulatorLease.findById(matchId).session(session);
+        const now = Date.now();
+        if (
+          !activeLease ||
+          activeLease.ownerId !== options.lease.ownerId ||
+          activeLease.fencingToken !== options.lease.fencingToken ||
+          activeLease.expiresAt.getTime() <= now
+        ) {
+          throw new LeaseNotHeldError(matchId, 'Lease expired or superseded by a newer fencing token');
+        }
+      }
 
       const match = await Match.findById(matchId).session(session);
       if (!match) {
@@ -349,55 +375,225 @@ export async function pruneOldBalls(
   });
 }
 
-let simulatorTimer: NodeJS.Timeout | null = null;
-let retentionTimer: NodeJS.Timeout | null = null;
-let simulatorRunning = false;
+export interface SimulatorRunnerOptions {
+  ownerId?: string;
+  leaseTtlMs?: number;
+  renewIntervalMs?: number;
+  ballIntervalMs?: number;
+  pruneIntervalMs?: number;
+  hub?: MatchHub;
+  allowInTest?: boolean;
+}
+
+export class SimulatorRunner {
+  readonly matchId: string;
+  readonly ownerId: string;
+  private readonly leaseTtlMs: number;
+  private readonly renewIntervalMs: number;
+  private readonly ballIntervalMs: number;
+  private readonly pruneIntervalMs: number;
+  private readonly hub: MatchHub;
+  private readonly allowInTest: boolean;
+
+  private running = false;
+  private currentLease: LeaseInfo | null = null;
+  private ballTimer: NodeJS.Timeout | null = null;
+  private renewTimer: NodeJS.Timeout | null = null;
+  private pruneTimer: NodeJS.Timeout | null = null;
+
+  constructor(matchId = 'demo', options: SimulatorRunnerOptions = {}) {
+    this.matchId = matchId;
+    this.ownerId = options.ownerId ?? crypto.randomUUID();
+    this.leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    this.renewIntervalMs = options.renewIntervalMs ?? DEFAULT_LEASE_RENEW_MS;
+    this.ballIntervalMs = options.ballIntervalMs ?? env.BALL_INTERVAL_MS;
+    this.pruneIntervalMs = options.pruneIntervalMs ?? 60_000;
+    this.hub = options.hub ?? matchHub;
+    this.allowInTest = options.allowInTest ?? false;
+  }
+
+  getActiveLease(): LeaseInfo | null {
+    if (!this.currentLease) return null;
+    if (this.currentLease.expiresAt.getTime() <= Date.now()) {
+      this.currentLease = null;
+      return null;
+    }
+    return this.currentLease;
+  }
+
+  async tryAcquire(): Promise<LeaseInfo | null> {
+    const acquired = await acquireLease(this.matchId, this.ownerId, this.leaseTtlMs);
+    this.currentLease = acquired;
+    return acquired;
+  }
+
+  async tryRenew(): Promise<LeaseInfo | null> {
+    if (!this.currentLease) {
+      return null;
+    }
+    const renewed = await renewLease(
+      this.matchId,
+      this.ownerId,
+      this.currentLease.fencingToken,
+      this.leaseTtlMs
+    );
+    this.currentLease = renewed;
+    if (!renewed) {
+      this.stopBallTimer();
+    }
+    return renewed;
+  }
+
+  async release(): Promise<boolean> {
+    const lease = this.currentLease;
+    this.currentLease = null;
+    this.stopBallTimer();
+    if (!lease) {
+      return releaseLease(this.matchId, this.ownerId);
+    }
+    return releaseLease(this.matchId, this.ownerId, lease.fencingToken);
+  }
+
+  async tickOnce(options: Omit<SimulateBallOptions, 'lease' | 'hub'> = {}) {
+    const lease = this.getActiveLease();
+    if (!lease) {
+      throw new LeaseNotHeldError(this.matchId);
+    }
+    try {
+      return await simulateNextBall(this.matchId, {
+        ...options,
+        hub: this.hub,
+        lease: { ownerId: lease.ownerId, fencingToken: lease.fencingToken },
+      });
+    } catch (err) {
+      if (err instanceof LeaseNotHeldError) {
+        this.currentLease = null;
+        this.stopBallTimer();
+      }
+      throw err;
+    }
+  }
+
+  start(): void {
+    if (!this.allowInTest && (env.NODE_ENV === 'test' || process.env.VITEST)) {
+      return;
+    }
+    if (this.running) return;
+    this.running = true;
+
+    const runRenewOrAcquireLoop = () => {
+      if (!this.running) return;
+      this.renewTimer = setTimeout(async () => {
+        try {
+          if (this.currentLease) {
+            const renewed = await this.tryRenew();
+            if (!renewed) {
+              console.warn(`Simulator lease lost for match ${this.matchId}; pausing ticks`);
+            }
+          } else {
+            const acquired = await this.tryAcquire();
+            if (acquired) {
+              this.ensureBallTimerRunning();
+            }
+          }
+        } catch (err) {
+          console.error('Simulator lease loop error:', err);
+          this.currentLease = null;
+          this.stopBallTimer();
+        } finally {
+          runRenewOrAcquireLoop();
+        }
+      }, this.renewIntervalMs);
+    };
+
+    const runPruneLoop = () => {
+      if (!this.running) return;
+      this.pruneTimer = setTimeout(async () => {
+        try {
+          if (this.getActiveLease()) {
+            await pruneOldBalls(this.matchId);
+          }
+        } catch (err) {
+          console.error('Retention prune error:', err);
+        } finally {
+          runPruneLoop();
+        }
+      }, this.pruneIntervalMs);
+    };
+
+    // Attempt immediate acquisition, then start periodic renewal/standby & prune loops
+    void this.tryAcquire()
+      .then((acquired) => {
+        if (acquired && this.running) {
+          this.ensureBallTimerRunning();
+        }
+      })
+      .catch((err) => {
+        console.error('Initial simulator lease acquisition error:', err);
+      })
+      .finally(() => {
+        runRenewOrAcquireLoop();
+        runPruneLoop();
+      });
+  }
+
+  stop(): void {
+    this.running = false;
+    this.stopBallTimer();
+    if (this.renewTimer) {
+      clearTimeout(this.renewTimer);
+      this.renewTimer = null;
+    }
+    if (this.pruneTimer) {
+      clearTimeout(this.pruneTimer);
+      this.pruneTimer = null;
+    }
+  }
+
+  private ensureBallTimerRunning(): void {
+    if (!this.running || this.ballTimer) return;
+    const scheduleNextBall = () => {
+      if (!this.running || !this.getActiveLease()) {
+        this.ballTimer = null;
+        return;
+      }
+      this.ballTimer = setTimeout(async () => {
+        this.ballTimer = null;
+        if (!this.running || !this.getActiveLease()) return;
+        try {
+          await this.tickOnce();
+        } catch (err) {
+          if (err instanceof LeaseNotHeldError) {
+            console.warn('Simulator tick skipped: lease no longer held');
+            return;
+          }
+          console.error('Simulator tick error:', err);
+        }
+        scheduleNextBall();
+      }, this.ballIntervalMs);
+    };
+    scheduleNextBall();
+  }
+
+  private stopBallTimer(): void {
+    if (this.ballTimer) {
+      clearTimeout(this.ballTimer);
+      this.ballTimer = null;
+    }
+  }
+}
+
+export const demoSimulator = new SimulatorRunner('demo');
 
 export function startDemoSimulator(matchId = 'demo'): void {
-  if (env.NODE_ENV === 'test' || process.env.VITEST) {
+  if (matchId === demoSimulator.matchId) {
+    demoSimulator.start();
     return;
   }
-  if (simulatorRunning) return;
-  simulatorRunning = true;
-
-  const scheduleNextBall = () => {
-    if (!simulatorRunning) return;
-    simulatorTimer = setTimeout(async () => {
-      try {
-        await simulateNextBall(matchId);
-      } catch (err) {
-        console.error('Simulator tick error:', err);
-      } finally {
-        scheduleNextBall();
-      }
-    }, env.BALL_INTERVAL_MS);
-  };
-
-  const scheduleNextPrune = () => {
-    if (!simulatorRunning) return;
-    retentionTimer = setTimeout(async () => {
-      try {
-        await pruneOldBalls(matchId);
-      } catch (err) {
-        console.error('Retention prune error:', err);
-      } finally {
-        scheduleNextPrune();
-      }
-    }, 60_000);
-  };
-
-  scheduleNextBall();
-  scheduleNextPrune();
+  const runner = new SimulatorRunner(matchId);
+  runner.start();
 }
 
 export function stopDemoSimulator(): void {
-  simulatorRunning = false;
-  if (simulatorTimer) {
-    clearTimeout(simulatorTimer);
-    simulatorTimer = null;
-  }
-  if (retentionTimer) {
-    clearTimeout(retentionTimer);
-    retentionTimer = null;
-  }
+  demoSimulator.stop();
 }
