@@ -1,7 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
-import type { PublicUser, UserRole } from '../models/User.js';
+import { User, type PublicUser, type UserRole } from '../models/User.js';
 
 export interface AuthRequest extends Request {
   user?: PublicUser;
@@ -54,15 +54,29 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
 }
 
 export function requireRole(...roles: UserRole[]) {
-  return (req: AuthRequest, res: Response, next: NextFunction): void => {
-    if (!req.user) {
-      res.status(401).json({ error: 'Authentication required' });
-      return;
+  return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      if (!roles.includes(req.user.role)) {
+        res.status(403).json({ error: 'Insufficient permissions' });
+        return;
+      }
+
+      // Admin-protected routes require BOTH the token role and the current stored DB role to be 'admin'
+      if (roles.includes('admin') && req.user.role === 'admin') {
+        const stored = await User.findById(req.user.id).select('role').lean<{ role: UserRole }>();
+        if (!stored || stored.role !== 'admin') {
+          res.status(403).json({ error: 'Insufficient permissions' });
+          return;
+        }
+      }
+
+      next();
+    } catch (err) {
+      next(err);
     }
-    if (!roles.includes(req.user.role)) {
-      res.status(403).json({ error: 'Insufficient permissions' });
-      return;
-    }
-    next();
   };
 }
