@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: node
+    plan: free
+    rootDir: .
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGO_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: JWT_EXPIRES_IN
+        value: 7d
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        value: Match Admin
+      - key: BALL_INTERVAL_MS
+        value: "2500"
+      - key: INNINGS_MAX_OVERS
+        value: "5"
+      - key: BALL_RETENTION_HOURS
+        value: "1"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_COMMENTARY_DAILY_CAP
+        value: "500"
+      - key: GEMINI_QA_DAILY_CAP
+        value: "200"
+      - key: GEMINI_MODERATION_DAILY_CAP
+        value: "500"
