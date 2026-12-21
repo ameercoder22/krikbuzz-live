@@ -24,6 +24,9 @@ import { acquireLease, LeaseNotHeldError } from '../../src/services/lease.js';
 import { MatchHub, serializeBall, serializeMatch } from '../../src/services/realtime/hub.js';
 import {
   commitTransactionWithRetry,
+  demoSimulator,
+  reconcileInsideLock,
+  reconcileMatchState,
   simulateNextBall,
   SimulatorRunner,
 } from '../../src/services/simulator.js';
@@ -296,22 +299,37 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     }
   });
 
-  it('C2: drains events buffered during the final snapshot query in both normal and overflow handoffs', async () => {
+  it('C2: drains events buffered during the final snapshot query (with entry signals) and discards stale scores in both branches', async () => {
     await simulateNextBall('demo', { delivery: ONE_RUN });
 
-    // --- Normal branch: live ball arrives during final score snapshot query ---
-    let releaseNormalSnapshot!: () => void;
-    const normalSnapshotGate = new Promise<void>((r) => {
-      releaseNormalSnapshot = r;
+    // --- Normal branch: live ball + stale/newer scores arrive during final score snapshot query ---
+    let signalNormalReplayEntered!: () => void;
+    const normalReplayEntered = new Promise<void>((r) => {
+      signalNormalReplayEntered = r;
     });
     let releaseNormalReplay!: () => void;
     const normalReplayGate = new Promise<void>((r) => {
       releaseNormalReplay = r;
     });
 
+    let signalNormalSnapshotEntered!: () => void;
+    const normalSnapshotEntered = new Promise<void>((r) => {
+      signalNormalSnapshotEntered = r;
+    });
+    let releaseNormalSnapshot!: () => void;
+    const normalSnapshotGate = new Promise<void>((r) => {
+      releaseNormalSnapshot = r;
+    });
+
     const normalHub = new MatchHub({
-      beforeReplayQuery: () => normalReplayGate,
-      beforeFinalSnapshotQuery: () => normalSnapshotGate,
+      beforeReplayQuery: async () => {
+        signalNormalReplayEntered();
+        await normalReplayGate;
+      },
+      beforeFinalSnapshotQuery: async () => {
+        signalNormalSnapshotEntered();
+        await normalSnapshotGate;
+      },
     });
     const normalServer = http.createServer(app);
     normalHub.attach(normalServer);
@@ -319,40 +337,88 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     const normalPort = (normalServer.address() as { port: number }).port;
 
     try {
-      // Expect: ball(1), score(buffered), score(fresh), ball(2 arrived during final snapshot) = 4
+      // Expect: ball(1), score(buffered seq=1), score(fresh seq=1), ball(2), score(newer seq=2) = 5
+      // Stale score(seq=1) buffered during final snapshot query must be discarded!
       const collect = connectWsAndCollect(
         `ws://127.0.0.1:${normalPort}/ws?matchId=demo&since=0`,
-        4
+        5
       );
-      await new Promise((r) => setTimeout(r, 40));
+      await normalReplayEntered;
 
-      const mSnap = await Match.findById('demo').lean();
+      const mSnap1 = serializeMatch((await Match.findById('demo').lean())!);
       normalHub.broadcast('demo', {
         type: 'score',
         matchId: 'demo',
         seq: 1,
-        match: serializeMatch(mSnap!),
+        match: mSnap1,
       });
       releaseNormalReplay();
 
-      // Wait briefly so flush reaches beforeFinalSnapshotQuery, then broadcast ball 2 during the snapshot await
-      await new Promise((r) => setTimeout(r, 40));
-      const { ball: b2 } = await simulateNextBall('demo', { delivery: ONE_RUN });
-      normalHub.broadcast('demo', serializeBall(b2));
+      await normalSnapshotEntered;
+      // Buffer a stale score(seq=1) + live ball(seq=2) + newer score(seq=2) while Match in DB is seq=1
+      normalHub.broadcast('demo', {
+        type: 'score',
+        matchId: 'demo',
+        seq: 1,
+        match: mSnap1,
+      });
+      normalHub.broadcast('demo', {
+        type: 'ball',
+        matchId: 'demo',
+        seq: 2,
+        cycle: 1,
+        innings: 1,
+        over: 1,
+        ballInOver: 2,
+        batter: 'R. Sharma',
+        bowler: 'M. Starc',
+        batterRuns: 1,
+        extraRuns: 0,
+        extraType: 'none',
+        wicket: false,
+        wicketKind: null,
+        legal: true,
+        commentary: null,
+        timestamp: new Date().toISOString(),
+      });
+      normalHub.broadcast('demo', {
+        type: 'score',
+        matchId: 'demo',
+        seq: 2,
+        match: { ...mSnap1, seq: 2 },
+      });
       releaseNormalSnapshot();
 
       const { ws, messages } = await collect;
-      expect(messages.filter((m) => m.type === 'ball').map((m) => m.seq)).toEqual([1, 2]);
+      expect(messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:1',
+        'score:1',
+        'score:1',
+        'ball:2',
+        'score:2',
+      ]);
       ws.close();
     } finally {
       normalHub.close();
       await new Promise<void>((r) => normalServer.close(() => r()));
     }
 
-    // --- Overflow branch: buffer overflows, then ball 3 arrives during resync snapshot query ---
+    // Advance DB to seq=2 for overflow branch
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    // --- Overflow branch: buffer overflows, then stale score + ball 3 + newer score arrive during resync snapshot ---
+    let signalOverflowReplayEntered!: () => void;
+    const overflowReplayEntered = new Promise<void>((r) => {
+      signalOverflowReplayEntered = r;
+    });
     let releaseOverflowReplay!: () => void;
     const overflowReplayGate = new Promise<void>((r) => {
       releaseOverflowReplay = r;
+    });
+
+    let signalOverflowSnapshotEntered!: () => void;
+    const overflowSnapshotEntered = new Promise<void>((r) => {
+      signalOverflowSnapshotEntered = r;
     });
     let releaseOverflowSnapshot!: () => void;
     const overflowSnapshotGate = new Promise<void>((r) => {
@@ -360,9 +426,15 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     });
 
     const overflowHub = new MatchHub({
-      maxReplayBuffer: 1,
-      beforeReplayQuery: () => overflowReplayGate,
-      beforeFinalSnapshotQuery: () => overflowSnapshotGate,
+      maxReplayBuffer: 3,
+      beforeReplayQuery: async () => {
+        signalOverflowReplayEntered();
+        await overflowReplayGate;
+      },
+      beforeFinalSnapshotQuery: async () => {
+        signalOverflowSnapshotEntered();
+        await overflowSnapshotGate;
+      },
     });
     const overflowServer = http.createServer(app);
     overflowHub.attach(overflowServer);
@@ -370,37 +442,36 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     const overflowPort = (overflowServer.address() as { port: number }).port;
 
     try {
-      // Expect: ball(1), ball(2), resync(seq=2), ball(3 arrived during resync snapshot) = 4
+      // Expect: ball(1), ball(2), resync(seq=2), ball(3), score(3) = 5 (stale score(seq=2) discarded!)
       const collect = connectWsAndCollect(
         `ws://127.0.0.1:${overflowPort}/ws?matchId=demo&since=0`,
-        4
+        5
       );
-      await new Promise((r) => setTimeout(r, 40));
+      await overflowReplayEntered;
 
-      // Push 2 messages to trigger maxReplayBuffer=1 overflow
-      overflowHub.broadcast('demo', {
-        type: 'chat',
-        matchId: 'demo',
-        id: '1',
-        userId: 'u1',
-        userName: 'Fan',
-        text: 'msg1',
-        createdAt: new Date().toISOString(),
-      });
-      overflowHub.broadcast('demo', {
-        type: 'chat',
-        matchId: 'demo',
-        id: '2',
-        userId: 'u1',
-        userName: 'Fan',
-        text: 'msg2',
-        createdAt: new Date().toISOString(),
-      });
+      // Push 4 messages (> maxReplayBuffer=3) to trigger initial overflow
+      for (let i = 1; i <= 4; i++) {
+        overflowHub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: String(i),
+          userId: 'u1',
+          userName: 'Fan',
+          text: `msg${i}`,
+          createdAt: new Date().toISOString(),
+        });
+      }
       releaseOverflowReplay();
 
-      // Wait for flush to pause in beforeFinalSnapshotQuery, then buffer a chat + live ball(seq=3)
-      // while Match in DB is still at seq=2 so resync(seq=2) is followed by both drained events
-      await new Promise((r) => setTimeout(r, 40));
+      await overflowSnapshotEntered;
+      const mSnap2 = serializeMatch((await Match.findById('demo').lean())!);
+      // Stale score(seq=2) must be discarded; ball(3) and score(3) must be kept
+      overflowHub.broadcast('demo', {
+        type: 'score',
+        matchId: 'demo',
+        seq: 2,
+        match: mSnap2,
+      });
       overflowHub.broadcast('demo', {
         type: 'ball',
         matchId: 'demo',
@@ -420,12 +491,22 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
         commentary: null,
         timestamp: new Date().toISOString(),
       });
+      overflowHub.broadcast('demo', {
+        type: 'score',
+        matchId: 'demo',
+        seq: 3,
+        match: { ...mSnap2, seq: 3 },
+      });
       releaseOverflowSnapshot();
 
       const { ws, messages } = await collect;
-      const ballSeqs = messages.filter((m) => m.type === 'ball').map((m) => m.seq);
-      expect(messages.some((m) => m.type === 'resync')).toBe(true);
-      expect(ballSeqs).toEqual([1, 2, 3]);
+      expect(messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:1',
+        'ball:2',
+        'resync:2',
+        'ball:3',
+        'score:3',
+      ]);
       ws.close();
     } finally {
       overflowHub.close();
@@ -589,5 +670,161 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     expect(res.body.truncated).toBe(true);
     expect(res.body.oldestRetainedSeq).toBe(3);
     expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual([3, 4]);
+  });
+
+  // --- ROUND 1 CODERABBIT FIXES (A, B, C) ---
+  it('R1-A1: reconcile racing with a serving simulator commit does not roll back score or lower seq', async () => {
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    // Force Match behind Ball (seq=1 while Ball seq=2 exists)
+    await Match.updateOne(
+      { _id: 'demo' },
+      { $set: { seq: 1, 'innings1.runs': 1, 'innings1.legalBalls': 1, legalBallsInOver: 1 } }
+    );
+
+    // Pause reconcile right before its conditional Match update while a serving simulator advances to seq=3
+    let signalBeforeWrite!: () => void;
+    const beforeWriteEntered = new Promise<void>((r) => {
+      signalBeforeWrite = r;
+    });
+    let releaseBeforeWrite!: () => void;
+    const beforeWriteGate = new Promise<void>((r) => {
+      releaseBeforeWrite = r;
+    });
+
+    const reconcilePromise = reconcileInsideLock('demo', {
+      beforeWrite: async () => {
+        signalBeforeWrite();
+        await beforeWriteGate;
+      },
+    });
+
+    await beforeWriteEntered;
+    // Serving simulator commits seq=3 (runs=3) directly while reconcile is paused at seq=1
+    await Match.updateOne(
+      { _id: 'demo' },
+      { $set: { seq: 3, 'innings1.runs': 3, 'innings1.legalBalls': 3, legalBallsInOver: 3 } }
+    );
+    releaseBeforeWrite();
+
+    await reconcilePromise;
+
+    const finalMatch = await Match.findById('demo').lean();
+    expect(finalMatch?.seq).toBe(3);
+    expect(finalMatch?.innings1.runs).toBe(3);
+  });
+
+  it('R1-A2: stale owner after takeover cannot rewrite successor match snapshot via delivery or reconcile', async () => {
+    const lease1 = await acquireLease('demo', 'owner-1', 50);
+    expect(lease1?.fencingToken).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 70));
+    const lease2 = await acquireLease('demo', 'owner-2', 5000);
+    expect(lease2?.fencingToken).toBe(2);
+
+    // Successor advances match to seq=2
+    await simulateNextBall('demo', { delivery: ONE_RUN, lease: lease2! });
+    await simulateNextBall('demo', { delivery: ONE_RUN, lease: lease2! });
+
+    // Stale owner-1 delivery fails with LeaseNotHeldError and does not touch Match
+    await expect(
+      simulateNextBall('demo', { delivery: ONE_RUN, lease: lease1! })
+    ).rejects.toThrow(LeaseNotHeldError);
+
+    // Direct fenced reconcile by stale owner-1 is also rejected
+    await expect(
+      reconcileMatchState('demo', { lease: lease1! })
+    ).rejects.toThrow(LeaseNotHeldError);
+
+    const matchAfter = await Match.findById('demo').lean();
+    expect(matchAfter?.seq).toBe(2);
+    expect(matchAfter?.innings1.runs).toBe(2);
+  });
+
+  it('R1-B: demoted admin token gets 403 on POST /api/matches/demo/simulate while fan token still gets 403', async () => {
+    await seedAdmin({
+      email: 'admin-revokable@krikbuzz.live',
+      password: 'AdminPassword!99',
+      name: 'Revokable Admin',
+    });
+    await demoSimulator.tryAcquire();
+
+    const adminLogin = await request(app).post('/api/auth/login').send({
+      email: 'admin-revokable@krikbuzz.live',
+      password: 'AdminPassword!99',
+    });
+    expect(adminLogin.status).toBe(200);
+    const oldAdminToken = adminLogin.body.token as string;
+
+    // Works before demotion
+    const beforeDemotion = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${oldAdminToken}`);
+    expect(beforeDemotion.status).toBe(200);
+
+    // Demote via ADMIN_EMAIL rotation
+    await seedAdmin({
+      email: 'replacement-admin@krikbuzz.live',
+      password: 'NewAdminPassword!99',
+      name: 'Replacement Admin',
+    });
+
+    // Old admin JWT still has role='admin' in payload, but DB role is now 'fan' -> 403
+    const afterDemotion = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${oldAdminToken}`);
+    expect(afterDemotion.status).toBe(403);
+
+    // Fan token behaves as before (403, never elevated)
+    const fanSignup = await request(app).post('/api/auth/signup').send({
+      email: 'normal-fan@krikbuzz.live',
+      password: 'fan-password-123',
+      name: 'Normal Fan',
+    });
+    const fanAttempt = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${fanSignup.body.token as string}`);
+    expect(fanAttempt.status).toBe(403);
+  });
+
+  it('R1-C: lease renewal during an in-flight tick does not spawn a second ball timer chain', async () => {
+    const runner = new SimulatorRunner('demo', {
+      ownerId: 'single-chain-owner',
+      leaseTtlMs: 5000,
+      renewIntervalMs: 25,
+      ballIntervalMs: 60,
+      allowInTest: true,
+    });
+
+    let activeTicks = 0;
+    let maxConcurrentTicks = 0;
+    let totalTicks = 0;
+
+    const origTickOnce = runner.tickOnce.bind(runner);
+    vi.spyOn(runner, 'tickOnce').mockImplementation(async (opts) => {
+      activeTicks += 1;
+      totalTicks += 1;
+      maxConcurrentTicks = Math.max(maxConcurrentTicks, activeTicks);
+      // Hold tick in-flight longer than renewIntervalMs (25ms) so renewals fire mid-tick
+      await new Promise((r) => setTimeout(r, 70));
+      try {
+        return await origTickOnce(opts);
+      } finally {
+        activeTicks -= 1;
+      }
+    });
+
+    try {
+      runner.start();
+      // With 60ms interval + 70ms tick (~130ms per cycle), 300ms should see at most 2-3 ticks, never concurrent
+      await new Promise((r) => setTimeout(r, 300));
+      expect(totalTicks).toBeGreaterThanOrEqual(1);
+      expect(totalTicks).toBeLessThanOrEqual(3);
+      expect(maxConcurrentTicks).toBe(1);
+    } finally {
+      runner.stop();
+      await runner.release();
+    }
   });
 });

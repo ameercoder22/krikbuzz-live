@@ -40,6 +40,12 @@ describe('Milestone 1: Env, Health, Auth & Roles, Matches', () => {
     const defaults = loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test' });
     expect(defaults.BALL_RETENTION_HOURS).toBe(1);
     expect(defaults.JWT_EXPIRES_IN).toBe('7d');
+    expect(
+      loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_EXPIRES_IN: '.5h' }).JWT_EXPIRES_IN
+    ).toBe('.5h');
+    expect(
+      loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_EXPIRES_IN: '0.5h' }).JWT_EXPIRES_IN
+    ).toBe('0.5h');
     expect(() => loadEnv({})).toThrow(/MONGO_URI is required/);
     expect(() =>
       loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_SECRET: 'short' })
@@ -49,6 +55,12 @@ describe('Milestone 1: Env, Health, Auth & Roles, Matches', () => {
     ).toThrow(/JWT_EXPIRES_IN/);
     expect(() =>
       loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_EXPIRES_IN: '0d' })
+    ).toThrow(/JWT_EXPIRES_IN/);
+    expect(() =>
+      loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_EXPIRES_IN: '.0h' })
+    ).toThrow(/JWT_EXPIRES_IN/);
+    expect(() =>
+      loadEnv({ MONGO_URI: 'mongodb://127.0.0.1:27017/test', JWT_EXPIRES_IN: '-5h' })
     ).toThrow(/JWT_EXPIRES_IN/);
   });
 

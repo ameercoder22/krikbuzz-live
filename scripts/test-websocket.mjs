@@ -78,6 +78,10 @@ function runSession({ label, since, initialMeta, targetLiveCount }) {
 
       if (msg.type === 'resync') {
         sawResync = true;
+        // Start a fresh contiguous segment from the resync boundary
+        prevSeq = null;
+        seenSeqs.clear();
+        replayedCount = 0;
         if (typeof msg.match?.oldestRetainedSeq === 'number') {
           expectedReplayStart = msg.match.oldestRetainedSeq;
         }
