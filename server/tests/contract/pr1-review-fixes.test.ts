@@ -853,14 +853,20 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
   });
 
   it('R2-2: unconfirmed commit verifies DB by seq and broadcasts once; if read fails, gap is delivered before next live ball', async () => {
-    const hub = new MatchHub();
+    let signalClientLive!: () => void;
+    const clientLive = new Promise<void>((r) => {
+      signalClientLive = r;
+    });
+    const hub = new MatchHub({
+      onClientLive: () => signalClientLive(),
+    });
     const server = http.createServer(app);
     hub.attach(server);
     await new Promise<void>((r) => server.listen(0, r));
     const port = (server.address() as { port: number }).port;
 
     try {
-      // Connect a live client expecting balls 1, 2, 3 (plus score messages -> collect 3 balls)
+      // Connect a live client and wait for the server-side LIVE signal before simulating any balls
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
       const receivedBalls: number[] = [];
       const threeBallsPromise = new Promise<void>((resolve, reject) => {
@@ -879,8 +885,7 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
           }
         });
       });
-      await new Promise<void>((resolve) => ws.on('open', () => resolve()));
-      await new Promise((r) => setTimeout(r, 30));
+      await clientLive;
 
       // Path A: ball 1 commits on DB, but commit confirmation throws UnknownTransactionCommitResult ->
       // DB lookup finds seq 1 and broadcasts it once
@@ -978,5 +983,239 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
       .post('/api/matches/demo/simulate')
       .set('Authorization', `Bearer ${freshLogin.body.token as string}`);
     expect(freshAttempt.status).toBe(200);
+  });
+
+  // --- ROUND 3 CODERABBIT FIXES (1, 2, 3, 4) ---
+  it('R3-1: replay buffer overflowing repeatedly during final snapshot read closes socket (1013) instead of going LIVE with a gap', async () => {
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    let wentLive = false;
+    const hub = new MatchHub({
+      maxReplayBuffer: 1,
+      maxHandoffOverflowRetries: 1,
+      beforeReplayQuery: async () => {
+        // Trigger initial overflow
+        hub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: 'r1',
+          userId: 'u1',
+          userName: 'Fan',
+          text: 'm1',
+          createdAt: new Date().toISOString(),
+        });
+        hub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: 'r2',
+          userId: 'u1',
+          userName: 'Fan',
+          text: 'm2',
+          createdAt: new Date().toISOString(),
+        });
+      },
+      beforeFinalSnapshotQuery: async () => {
+        // Overflow again on every snapshot read attempt
+        hub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: 's1',
+          userId: 'u1',
+          userName: 'Fan',
+          text: 's1',
+          createdAt: new Date().toISOString(),
+        });
+        hub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: 's2',
+          userId: 'u1',
+          userName: 'Fan',
+          text: 's2',
+          createdAt: new Date().toISOString(),
+        });
+      },
+      onClientLive: () => {
+        wentLive = true;
+      },
+    });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+      const closeCode = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Socket was not closed on persistent overflow')), 3000);
+        ws.on('close', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+
+      expect(closeCode).toBe(1013);
+      expect(wentLive).toBe(false);
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('R3-2: losing the simulator lease closes connected WebSockets with code 1001 so viewers reconnect', async () => {
+    let signalClientLive!: () => void;
+    const clientLive = new Promise<void>((r) => {
+      signalClientLive = r;
+    });
+    const hub = new MatchHub({ onClientLive: () => signalClientLive() });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    const runner = new SimulatorRunner('demo', {
+      ownerId: 'outgoing-owner',
+      leaseTtlMs: 50,
+      hub,
+    });
+
+    try {
+      const lease1 = await runner.tryAcquire();
+      expect(lease1?.fencingToken).toBe(1);
+
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+      await clientLive;
+
+      const closeCodePromise = new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Client not closed on lease loss')), 3000);
+        ws.on('close', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+
+      // Let lease expire and another instance take over
+      await new Promise((r) => setTimeout(r, 70));
+      const lease2 = await acquireLease('demo', 'incoming-owner', 5000);
+      expect(lease2?.fencingToken).toBe(2);
+
+      // Outgoing owner attempts renewal -> loses lease -> closes match WebSockets with 1001
+      const renewed = await runner.tryRenew();
+      expect(renewed).toBeNull();
+      expect(await closeCodePromise).toBe(1001);
+      expect(hub.getConnectedCount('demo')).toBe(0);
+    } finally {
+      runner.stop();
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('R3-3: missed-ball recovery query failure still returns committed ball success, keeps gap pending, never broadcasts ahead, and retries on next ball', async () => {
+    let signalClientLive!: () => void;
+    const clientLive = new Promise<void>((r) => {
+      signalClientLive = r;
+    });
+    const hub = new MatchHub({ onClientLive: () => signalClientLive() });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+      const receivedBalls: number[] = [];
+      const fourBallsPromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`Timed out; received balls: ${JSON.stringify(receivedBalls)}`)),
+          5000
+        );
+        ws.on('message', (data) => {
+          const msg = JSON.parse(data.toString()) as { type: string; seq?: number };
+          if (msg.type === 'ball' && typeof msg.seq === 'number') {
+            receivedBalls.push(msg.seq);
+            if (receivedBalls.length >= 4) {
+              clearTimeout(timer);
+              resolve();
+            }
+          }
+        });
+      });
+      await clientLive;
+
+      // Ball 1 succeeds normally
+      await simulateNextBall('demo', { delivery: ONE_RUN, hub });
+
+      // Ball 2 commits but confirmation + verification read fail -> gap marked
+      await expect(
+        simulateNextBall('demo', {
+          delivery: ONE_RUN,
+          hub,
+          commitFn: async (session) => {
+            await session.commitTransaction();
+            const err = new Error('Unknown commit result') as Error & { errorLabels?: string[] };
+            err.errorLabels = ['UnknownTransactionCommitResult'];
+            throw err;
+          },
+          verifyCommittedBall: async () => {
+            throw new Error('Read timeout');
+          },
+        })
+      ).rejects.toThrow('Unknown commit result');
+      expect(hub.hasBroadcastGap('demo')).toBe(true);
+
+      // Ball 3 commits, but missed-ball recovery query fails -> must STILL succeed, keep gap pending, and NOT send ball 3 ahead of ball 2
+      const res3 = await simulateNextBall('demo', {
+        delivery: ONE_RUN,
+        hub,
+        fetchMissedBalls: async () => {
+          throw new Error('Temporary DB read failure');
+        },
+      });
+      expect(res3.ball.seq).toBe(3);
+      expect(hub.hasBroadcastGap('demo')).toBe(true);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(receivedBalls).toEqual([1]);
+
+      // Ball 4 commits with healthy recovery query -> delivers missed [2, 3] then 4 in exact order
+      const res4 = await simulateNextBall('demo', { delivery: ONE_RUN, hub });
+      expect(res4.ball.seq).toBe(4);
+      expect(hub.hasBroadcastGap('demo')).toBe(false);
+
+      await fourBallsPromise;
+      expect(receivedBalls).toEqual([1, 2, 3, 4]);
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('R3-4: verifyCommittedBall retries when Match.seq < seq and marks broadcast gap instead of broadcasting stale Match', async () => {
+    const hub = new MatchHub();
+    const verifySpy = vi.fn(async (id: string, seq: number) => {
+      const ball = await Ball.findOne({ matchId: id, seq }).lean();
+      const match = await Match.findById(id).lean();
+      // Return a stale Match (seq = 0 < attemptedSeq = 1)
+      return { ball, match: match ? { ...match, seq: 0 } : null };
+    });
+
+    await expect(
+      simulateNextBall('demo', {
+        delivery: ONE_RUN,
+        hub,
+        commitFn: async (session) => {
+          await session.commitTransaction();
+          const err = new Error('Unknown commit result') as Error & { errorLabels?: string[] };
+          err.errorLabels = ['UnknownTransactionCommitResult'];
+          throw err;
+        },
+        verifyCommittedBall: verifySpy,
+      })
+    ).rejects.toThrow('Unknown commit result');
+
+    expect(verifySpy).toHaveBeenCalledTimes(3);
+    expect(hub.hasBroadcastGap('demo')).toBe(true);
+    expect(hub.getLastBroadcastSeq('demo')).toBe(0);
   });
 });
