@@ -26,6 +26,7 @@ import { matchHub, serializeBall, serializeMatch, type MatchHub } from './realti
 
 const MAX_TX_RETRIES = 3;
 const MAX_COMMIT_RETRIES = 3;
+const MAX_VERIFY_RETRIES = 3;
 
 function isTransientTxError(err: unknown): boolean {
   const e = err as { code?: number; errorLabels?: string[] };
@@ -241,6 +242,7 @@ export interface SimulateBallOptions {
     matchId: string,
     seq: number
   ) => Promise<{ ball: IBall | null; match: IMatch | null }>;
+  fetchMissedBalls?: (matchId: string, afterSeq: number, beforeSeq: number) => Promise<IBall[]>;
   computeLeaderboard?: (
     matchId: string,
     cycle: number
@@ -383,17 +385,42 @@ export async function executeBallTransaction(
       break;
     } catch (err) {
       if (isUnknownCommitResult(err) && attemptedSeq !== null) {
-        // Commit confirmation failed after retries: check DB by seq to see if it committed
-        try {
-          const verified = await verifyCommittedBall(matchId, attemptedSeq);
-          if (verified.ball && verified.match) {
-            savedBall = verified.ball;
-            updatedMatch = verified.match;
-            overEndedCycle = attemptedOverEndedCycle;
-            break;
+        // Commit confirmation failed after retries: check DB by seq, accepting Match
+        // only when match.seq >= attemptedSeq; retry a few times, else mark the gap.
+        let sawCommittedBall = false;
+        let verifyFailed = false;
+
+        for (let verifyAttempt = 1; verifyAttempt <= MAX_VERIFY_RETRIES; verifyAttempt++) {
+          try {
+            const verified = await verifyCommittedBall(matchId, attemptedSeq);
+            if (verified.ball) {
+              sawCommittedBall = true;
+              if (verified.match && verified.match.seq >= attemptedSeq) {
+                savedBall = verified.ball;
+                updatedMatch = verified.match;
+                overEndedCycle = attemptedOverEndedCycle;
+                break;
+              }
+            } else {
+              // Ball not found in DB -> did not commit
+              break;
+            }
+          } catch {
+            verifyFailed = true;
           }
-        } catch {
-          // Verification read also failed; mark a broadcast gap so the next live ball delivers it
+
+          if (verifyAttempt < MAX_VERIFY_RETRIES) {
+            await new Promise((r) => setTimeout(r, 20 * verifyAttempt));
+          }
+        }
+
+        if (savedBall && updatedMatch) {
+          break;
+        }
+
+        if (sawCommittedBall || verifyFailed) {
+          // Ball committed (or verification read failed) without a fresh Match snapshot:
+          // mark broadcast gap so the next live ball delivers it in order.
           hub.markBroadcastGap(matchId);
           throw err;
         }
@@ -428,31 +455,43 @@ export async function executeBallTransaction(
     throw new Error(`Failed to simulate ball for match ${matchId}`);
   }
 
-  // If a prior unconfirmed commit left a broadcast gap, deliver missed committed balls in order first
+  // If a prior unconfirmed commit left a broadcast gap, deliver missed committed balls in order first.
+  // If this recovery query fails, keep the gap pending, do NOT broadcast savedBall ahead of it,
+  // and still return success for the already-committed ball.
+  const fetchMissedBalls =
+    options.fetchMissedBalls ??
+    (async (id: string, afterSeq: number, beforeSeq: number) =>
+      Ball.find({ matchId: id, seq: { $gt: afterSeq, $lt: beforeSeq } })
+        .sort({ seq: 1 })
+        .lean<IBall[]>());
+
+  let gapBlocksBroadcast = false;
   if (hub.hasBroadcastGap(matchId)) {
-    const lastSent = hub.getLastBroadcastSeq(matchId);
-    const missedBalls = await Ball.find({
-      matchId,
-      seq: { $gt: lastSent, $lt: savedBall.seq },
-    })
-      .sort({ seq: 1 })
-      .lean<IBall[]>();
-    for (const missed of missedBalls) {
-      hub.broadcast(matchId, serializeBall(missed));
+    try {
+      const lastSent = hub.getLastBroadcastSeq(matchId);
+      const missedBalls = await fetchMissedBalls(matchId, lastSent, savedBall.seq);
+      for (const missed of missedBalls) {
+        hub.broadcast(matchId, serializeBall(missed));
+      }
+      hub.clearBroadcastGap(matchId);
+    } catch (err) {
+      gapBlocksBroadcast = true;
+      console.error('Missed-ball broadcast recovery query failed; keeping gap pending:', err);
     }
-    hub.clearBroadcastGap(matchId);
   }
 
-  // Broadcast only after transaction commit (at most once per seq)
-  if (savedBall.seq > hub.getLastBroadcastSeq(matchId)) {
-    hub.broadcast(matchId, serializeBall(savedBall));
+  // Broadcast only after transaction commit (at most once per seq, and never ahead of an unresolved gap)
+  if (!gapBlocksBroadcast) {
+    if (savedBall.seq > hub.getLastBroadcastSeq(matchId)) {
+      hub.broadcast(matchId, serializeBall(savedBall));
+    }
+    hub.broadcast(matchId, {
+      type: 'score',
+      matchId,
+      seq: updatedMatch.seq,
+      match: serializeMatch(updatedMatch),
+    });
   }
-  hub.broadcast(matchId, {
-    type: 'score',
-    matchId,
-    seq: updatedMatch.seq,
-    match: serializeMatch(updatedMatch),
-  });
 
   if (overEndedCycle !== null) {
     try {
@@ -628,13 +667,17 @@ export class SimulatorRunner {
     this.currentLease = renewed;
     if (!renewed) {
       this.stopBallTimer();
+      this.hub.closeMatchClients(this.matchId, 1001, 'Simulator lease lost; reconnect');
     }
     return renewed;
   }
 
-  clearLocalLease(): void {
+  clearLocalLease(closeClients = false): void {
     this.currentLease = null;
     this.stopBallTimer();
+    if (closeClients) {
+      this.hub.closeMatchClients(this.matchId, 1001, 'Simulator lease lost; reconnect');
+    }
   }
 
   async release(): Promise<boolean> {
@@ -662,6 +705,7 @@ export class SimulatorRunner {
       if (err instanceof LeaseNotHeldError) {
         this.currentLease = null;
         this.stopBallTimer();
+        this.hub.closeMatchClients(this.matchId, 1001, 'Simulator lease lost; reconnect');
       }
       throw err;
     }
@@ -693,9 +737,13 @@ export class SimulatorRunner {
             }
           }
         } catch (err) {
+          const hadLease = this.currentLease !== null;
           console.error('Simulator lease loop error:', err);
           this.currentLease = null;
           this.stopBallTimer();
+          if (hadLease) {
+            this.hub.closeMatchClients(this.matchId, 1001, 'Simulator lease lost; reconnect');
+          }
         } finally {
           runRenewOrAcquireLoop();
         }
@@ -809,7 +857,7 @@ export async function reconcileOnStartup(
     return await reconcileFn(matchId, { lease: initialLease });
   } catch (err) {
     if (err instanceof LeaseNotHeldError) {
-      runner.clearLocalLease();
+      runner.clearLocalLease(true);
       console.warn(
         `Startup reconcile lost lease authority for match "${matchId}"; continuing in standby`
       );

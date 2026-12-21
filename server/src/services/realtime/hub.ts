@@ -9,6 +9,7 @@ export const MAX_REPLAY_BUFFER = 500;
 export const MAX_LIVE_WS_BUFFER = 1024 * 1024; // 1 MB (live fan-out only)
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const MAX_RESYNC_RETRIES = 3;
+const MAX_HANDOFF_OVERFLOW_RETRIES = 2;
 
 export type ServerWsMessage =
   | {
@@ -132,8 +133,10 @@ export interface ReplayOptions {
   maxLiveBuffer?: number;
   heartbeatIntervalMs?: number;
   maxResyncRetries?: number;
+  maxHandoffOverflowRetries?: number;
   beforeReplayQuery?: () => Promise<void>;
   beforeFinalSnapshotQuery?: () => Promise<void>;
+  onClientLive?: (matchId: string) => void;
 }
 
 export class MatchHub {
@@ -148,8 +151,10 @@ export class MatchHub {
   private readonly maxLiveBuffer: number;
   private readonly heartbeatIntervalMs: number;
   private readonly maxResyncRetries: number;
+  private readonly maxHandoffOverflowRetries: number;
   private readonly beforeReplayQuery?: () => Promise<void>;
   private readonly beforeFinalSnapshotQuery?: () => Promise<void>;
+  private readonly onClientLive?: (matchId: string) => void;
 
   constructor(options: ReplayOptions = {}) {
     this.batchSize = options.batchSize ?? REPLAY_BATCH_SIZE;
@@ -158,8 +163,11 @@ export class MatchHub {
     this.maxLiveBuffer = options.maxLiveBuffer ?? MAX_LIVE_WS_BUFFER;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
     this.maxResyncRetries = options.maxResyncRetries ?? MAX_RESYNC_RETRIES;
+    this.maxHandoffOverflowRetries =
+      options.maxHandoffOverflowRetries ?? MAX_HANDOFF_OVERFLOW_RETRIES;
     this.beforeReplayQuery = options.beforeReplayQuery;
     this.beforeFinalSnapshotQuery = options.beforeFinalSnapshotQuery;
+    this.onClientLive = options.onClientLive;
   }
 
   attach(server: HttpServer): WebSocketServer {
@@ -230,6 +238,23 @@ export class MatchHub {
       this.wss = null;
     }
     this.rooms.clear();
+  }
+
+  closeMatchClients(
+    matchId: string,
+    code = 1001,
+    reason = 'Simulator lease lost; reconnect'
+  ): void {
+    const room = this.rooms.get(matchId);
+    if (!room) return;
+    for (const client of room) {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.close(code, reason);
+      } else {
+        client.ws.terminate();
+      }
+    }
+    this.rooms.delete(matchId);
   }
 
   getConnectedCount(matchId: string): number {
@@ -571,9 +596,46 @@ export class MatchHub {
   private async flushBufferAndGoLive(client: ClientState): Promise<void> {
     const { ws, matchId } = client;
 
-    if (client.bufferOverflowed) {
-      // Clear stale overflowed buffer BEFORE querying snapshot so events arriving
-      // during the snapshot query are captured and drained before going LIVE.
+    // Normal branch first if buffer did not overflow during DB replay
+    if (!client.bufferOverflowed) {
+      const hadScoreUpdate = this.drainBufferSync(client);
+
+      if (!hadScoreUpdate) {
+        client.state = 'LIVE';
+        this.onClientLive?.(matchId);
+        return;
+      }
+
+      if (ws.readyState !== WebSocket.OPEN) return;
+
+      if (this.beforeFinalSnapshotQuery) {
+        await this.beforeFinalSnapshotQuery();
+      }
+      const freshMatch = await Match.findById(matchId).lean<IMatch>();
+
+      // If buffer overflowed during the final snapshot read, do NOT go LIVE with a silent gap;
+      // fall through into the bounded resync-handoff loop below.
+      if (!client.bufferOverflowed) {
+        if (freshMatch && ws.readyState === WebSocket.OPEN) {
+          this.sendJson(ws, {
+            type: 'score',
+            matchId,
+            seq: freshMatch.seq,
+            match: serializeMatch(freshMatch),
+          });
+        }
+        this.drainBufferSync(client, freshMatch?.seq);
+        client.state = 'LIVE';
+        this.onClientLive?.(matchId);
+        return;
+      }
+    }
+
+    // Overflow handoff loop: retry resync snapshot up to maxHandoffOverflowRetries;
+    // if buffer still overflows during snapshot read, close socket so client reconnects with since=
+    for (let attempt = 0; attempt <= this.maxHandoffOverflowRetries; attempt++) {
+      if (ws.readyState !== WebSocket.OPEN) return;
+
       client.buffer = [];
       client.bufferOverflowed = false;
 
@@ -581,7 +643,13 @@ export class MatchHub {
         await this.beforeFinalSnapshotQuery();
       }
       const freshMatch = await Match.findById(matchId).lean<IMatch>();
-      if (freshMatch && ws.readyState === WebSocket.OPEN) {
+      if (ws.readyState !== WebSocket.OPEN) return;
+
+      if (client.bufferOverflowed) {
+        continue;
+      }
+
+      if (freshMatch) {
         this.sendJson(ws, {
           type: 'resync',
           matchId,
@@ -591,35 +659,17 @@ export class MatchHub {
         client.lastSentSeq = freshMatch.seq;
       }
 
-      // Synchronously drain any events buffered during the snapshot query, discarding
-      // stale score messages with seq <= freshMatch.seq, then flip to LIVE
       this.drainBufferSync(client, freshMatch?.seq);
       client.state = 'LIVE';
+      this.onClientLive?.(matchId);
       return;
     }
 
-    const hadScoreUpdate = this.drainBufferSync(client);
-
-    // Send one fresh score snapshot if any score update was buffered, then
-    // synchronously drain any new events that arrived during the snapshot query
-    // (discarding stale score messages with seq <= freshMatch.seq).
-    if (hadScoreUpdate && ws.readyState === WebSocket.OPEN) {
-      if (this.beforeFinalSnapshotQuery) {
-        await this.beforeFinalSnapshotQuery();
-      }
-      const freshMatch = await Match.findById(matchId).lean<IMatch>();
-      if (freshMatch && ws.readyState === WebSocket.OPEN) {
-        this.sendJson(ws, {
-          type: 'score',
-          matchId,
-          seq: freshMatch.seq,
-          match: serializeMatch(freshMatch),
-        });
-      }
-      this.drainBufferSync(client, freshMatch?.seq);
+    // Still overflowing after max retries: close cleanly so client reconnects with since=
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.close(1013, 'Replay buffer overflow; reconnect with since');
     }
-
-    client.state = 'LIVE';
+    this.rooms.get(matchId)?.delete(client);
   }
 
   private sendJson(ws: WebSocket, payload: ServerWsMessage): void {
