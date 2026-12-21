@@ -11,8 +11,10 @@ import { User } from '../../src/models/User.js';
 import { Match } from '../../src/models/Match.js';
 import { Ball } from '../../src/models/Ball.js';
 import { Prediction } from '../../src/models/Prediction.js';
+import { SimulatorLease } from '../../src/models/SimulatorLease.js';
 import { MatchHub, serializeMatch } from '../../src/services/realtime/hub.js';
 import {
+  demoSimulator,
   executeBallTransaction,
   pruneOldBalls,
   reconcileMatchState,
@@ -117,8 +119,10 @@ beforeEach(async () => {
     Match.deleteMany({}),
     Ball.deleteMany({}),
     Prediction.deleteMany({}),
+    SimulatorLease.deleteMany({}),
   ]);
   await seedInitialData();
+  await demoSimulator.tryAcquire();
 });
 
 describe('Milestone 2: Transactions, Reconcile, Retention, Balls/Simulate, WS Replay', () => {
