@@ -1,11 +1,18 @@
 import './config/dns.js';
 import http from 'node:http';
 import { env } from './config/env.js';
-import { connectDb } from './db/connect.js';
+import { connectDb, disconnectDb } from './db/connect.js';
 import { seedInitialData } from './db/seed.js';
 import { createApp } from './app.js';
 import { matchHub } from './services/realtime/hub.js';
-import { reconcileMatchState, startDemoSimulator, stopDemoSimulator } from './services/simulator.js';
+import {
+  demoSimulator,
+  reconcileMatchState,
+  startDemoSimulator,
+  stopDemoSimulator,
+} from './services/simulator.js';
+
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 async function main() {
   await connectDb(env.MONGO_URI);
@@ -16,18 +23,43 @@ async function main() {
   const server = http.createServer(app);
   matchHub.attach(server);
 
-  server.listen(env.PORT, () => {
-    console.log(`Krikbuzz Live server listening on http://localhost:${env.PORT}`);
+  server.listen(env.PORT, '0.0.0.0', () => {
+    console.log(`Krikbuzz Live server listening on http://0.0.0.0:${env.PORT}`);
     startDemoSimulator('demo');
   });
 
-  const shutdown = () => {
-    stopDemoSimulator();
-    matchHub.close();
-    server.close(() => process.exit(0));
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down gracefully...`);
+
+    const forceTimer = setTimeout(() => {
+      console.error('Forced exit after shutdown timeout');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    forceTimer.unref();
+
+    try {
+      stopDemoSimulator();
+      await demoSimulator.release().catch((err) => {
+        console.error('Error releasing simulator lease during shutdown:', err);
+      });
+      matchHub.close(1001, 'Server shutting down');
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      await disconnectDb();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch (err) {
+      console.error('Error during graceful shutdown:', err);
+      process.exit(1);
+    }
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
 main().catch((err) => {

@@ -192,14 +192,18 @@ export class MatchHub {
     return wss;
   }
 
-  close(): void {
+  close(code = 1001, reason = 'Server shutting down'): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
     if (this.wss) {
       for (const client of this.wss.clients) {
-        client.terminate();
+        if (client.readyState === WebSocket.OPEN) {
+          client.close(code, reason);
+        } else {
+          client.terminate();
+        }
       }
       this.wss.close();
       this.wss = null;

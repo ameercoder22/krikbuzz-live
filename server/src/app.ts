@@ -1,12 +1,22 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import { healthRouter } from './routes/health.js';
 import { authRouter } from './routes/auth.js';
 import { matchesRouter } from './routes/matches.js';
 
-export function createApp(configureRoutes?: (app: express.Express) => void) {
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_CLIENT_DIST_DIR = path.resolve(__dirname, '../../../client/dist');
+
+export function createApp(
+  configureRoutes?: (app: express.Express) => void,
+  clientDistDir = DEFAULT_CLIENT_DIST_DIR
+) {
   const app = express();
 
+  app.set('trust proxy', 1);
   app.use(cors());
   app.use(express.json());
 
@@ -21,6 +31,23 @@ export function createApp(configureRoutes?: (app: express.Express) => void) {
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });
+
+  // Static client hook: serve built React app if present, else plain landing page at '/'
+  const indexHtmlPath = path.join(clientDistDir, 'index.html');
+  if (fs.existsSync(clientDistDir) && fs.existsSync(indexHtmlPath)) {
+    app.use(express.static(clientDistDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
+        next();
+        return;
+      }
+      res.sendFile(indexHtmlPath);
+    });
+  } else {
+    app.get('/', (_req, res) => {
+      res.type('text/plain').send('Krikbuzz Live API is running. Health: /api/health');
+    });
+  }
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof SyntaxError && 'body' in err) {
