@@ -7,7 +7,7 @@ import { createApp } from './app.js';
 import { matchHub } from './services/realtime/hub.js';
 import {
   demoSimulator,
-  reconcileMatchState,
+  reconcileOnStartup,
   startDemoSimulator,
   stopDemoSimulator,
 } from './services/simulator.js';
@@ -17,10 +17,7 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
 async function main() {
   await connectDb(env.MONGO_URI);
   await seedInitialData();
-  const initialLease = await demoSimulator.tryAcquire();
-  if (initialLease) {
-    await reconcileMatchState('demo', { lease: initialLease });
-  }
+  await reconcileOnStartup('demo', demoSimulator);
 
   const app = createApp();
   const server = http.createServer(app);

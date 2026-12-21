@@ -138,6 +138,8 @@ export interface ReplayOptions {
 
 export class MatchHub {
   private rooms = new Map<string, Set<ClientState>>();
+  private lastBroadcastBallSeq = new Map<string, number>();
+  private pendingBroadcastGap = new Set<string>();
   private wss: WebSocketServer | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private readonly batchSize: number;
@@ -234,7 +236,30 @@ export class MatchHub {
     return this.rooms.get(matchId)?.size ?? 0;
   }
 
+  getLastBroadcastSeq(matchId: string): number {
+    return this.lastBroadcastBallSeq.get(matchId) ?? 0;
+  }
+
+  markBroadcastGap(matchId: string): void {
+    this.pendingBroadcastGap.add(matchId);
+  }
+
+  hasBroadcastGap(matchId: string): boolean {
+    return this.pendingBroadcastGap.has(matchId);
+  }
+
+  clearBroadcastGap(matchId: string): void {
+    this.pendingBroadcastGap.delete(matchId);
+  }
+
   broadcast(matchId: string, msg: ServerWsMessage): void {
+    if (msg.type === 'ball') {
+      const prev = this.lastBroadcastBallSeq.get(matchId) ?? 0;
+      if (msg.seq > prev) {
+        this.lastBroadcastBallSeq.set(matchId, msg.seq);
+      }
+    }
+
     const room = this.rooms.get(matchId);
     if (!room) return;
 

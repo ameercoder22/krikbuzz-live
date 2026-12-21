@@ -236,6 +236,11 @@ export interface SimulateBallOptions {
   maxRetries?: number;
   lease?: Pick<LeaseInfo, 'ownerId' | 'fencingToken'>;
   injectAfterBallInsert?: () => Promise<void>;
+  commitFn?: (session: mongoose.ClientSession) => Promise<void>;
+  verifyCommittedBall?: (
+    matchId: string,
+    seq: number
+  ) => Promise<{ ball: IBall | null; match: IMatch | null }>;
   computeLeaderboard?: (
     matchId: string,
     cycle: number
@@ -258,10 +263,22 @@ export async function executeBallTransaction(
   let savedBall = null as IBall | null;
   let updatedMatch = null as IMatch | null;
   let overEndedCycle = null as number | null;
+  const commitFn = options.commitFn ?? ((s: mongoose.ClientSession) => commitTransactionWithRetry(s));
+  const verifyCommittedBall =
+    options.verifyCommittedBall ??
+    (async (id: string, seq: number) => {
+      const [ball, match] = await Promise.all([
+        Ball.findOne({ matchId: id, seq }).lean<IBall>(),
+        Match.findById(id).lean<IMatch>(),
+      ]);
+      return { ball, match };
+    });
 
   while (attempt <= maxRetries) {
     attempt += 1;
     const session = await mongoose.startSession();
+    let attemptedSeq: number | null = null;
+    let attemptedOverEndedCycle: number | null = null;
     try {
       session.startTransaction();
 
@@ -294,6 +311,7 @@ export async function executeBallTransaction(
 
       const delivery = options.delivery ?? generateRandomDelivery();
       const applied = applyDelivery(match, delivery, maxOvers);
+      attemptedSeq = applied.ballRecord.seq;
 
       const [createdBall] = await Ball.create(
         [
@@ -339,6 +357,7 @@ export async function executeBallTransaction(
           );
         }
         overEndedCycle = cycle;
+        attemptedOverEndedCycle = cycle;
       }
 
       if (applied.inningsEndedForVoid) {
@@ -358,11 +377,28 @@ export async function executeBallTransaction(
         );
       }
 
-      await commitTransactionWithRetry(session);
+      await commitFn(session);
       savedBall = createdBall;
       updatedMatch = nextMatch;
       break;
     } catch (err) {
+      if (isUnknownCommitResult(err) && attemptedSeq !== null) {
+        // Commit confirmation failed after retries: check DB by seq to see if it committed
+        try {
+          const verified = await verifyCommittedBall(matchId, attemptedSeq);
+          if (verified.ball && verified.match) {
+            savedBall = verified.ball;
+            updatedMatch = verified.match;
+            overEndedCycle = attemptedOverEndedCycle;
+            break;
+          }
+        } catch {
+          // Verification read also failed; mark a broadcast gap so the next live ball delivers it
+          hub.markBroadcastGap(matchId);
+          throw err;
+        }
+      }
+
       if (session.inTransaction()) {
         await session.abortTransaction();
       }
@@ -392,8 +428,25 @@ export async function executeBallTransaction(
     throw new Error(`Failed to simulate ball for match ${matchId}`);
   }
 
-  // Broadcast only after transaction commit
-  hub.broadcast(matchId, serializeBall(savedBall));
+  // If a prior unconfirmed commit left a broadcast gap, deliver missed committed balls in order first
+  if (hub.hasBroadcastGap(matchId)) {
+    const lastSent = hub.getLastBroadcastSeq(matchId);
+    const missedBalls = await Ball.find({
+      matchId,
+      seq: { $gt: lastSent, $lt: savedBall.seq },
+    })
+      .sort({ seq: 1 })
+      .lean<IBall[]>();
+    for (const missed of missedBalls) {
+      hub.broadcast(matchId, serializeBall(missed));
+    }
+    hub.clearBroadcastGap(matchId);
+  }
+
+  // Broadcast only after transaction commit (at most once per seq)
+  if (savedBall.seq > hub.getLastBroadcastSeq(matchId)) {
+    hub.broadcast(matchId, serializeBall(savedBall));
+  }
   hub.broadcast(matchId, {
     type: 'score',
     matchId,
@@ -579,6 +632,11 @@ export class SimulatorRunner {
     return renewed;
   }
 
+  clearLocalLease(): void {
+    this.currentLease = null;
+    this.stopBallTimer();
+  }
+
   async release(): Promise<boolean> {
     const lease = this.currentLease;
     this.currentLease = null;
@@ -732,6 +790,34 @@ export class SimulatorRunner {
 }
 
 export const demoSimulator = new SimulatorRunner('demo');
+
+/**
+ * Acquires the simulator lease and runs startup reconciliation.
+ * Treats LeaseNotHeldError as loss of authority (keeps serving as standby).
+ * Any other error is rethrown to fail startup.
+ */
+export async function reconcileOnStartup(
+  matchId = 'demo',
+  runner: Pick<SimulatorRunner, 'tryAcquire' | 'clearLocalLease'> = demoSimulator,
+  reconcileFn: typeof reconcileMatchState = reconcileMatchState
+): Promise<boolean> {
+  const initialLease = await runner.tryAcquire();
+  if (!initialLease) {
+    return false;
+  }
+  try {
+    return await reconcileFn(matchId, { lease: initialLease });
+  } catch (err) {
+    if (err instanceof LeaseNotHeldError) {
+      runner.clearLocalLease();
+      console.warn(
+        `Startup reconcile lost lease authority for match "${matchId}"; continuing in standby`
+      );
+      return false;
+    }
+    throw err;
+  }
+}
 
 export function startDemoSimulator(matchId = 'demo'): void {
   if (matchId === demoSimulator.matchId) {
