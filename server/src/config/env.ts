@@ -12,7 +12,7 @@ const DEV_JWT_DEFAULT = 'dev-secret-change-me-in-production-32ch';
 const DEV_ADMIN_PASSWORD_DEFAULT = 'admin123456';
 
 const JWT_EXPIRES_IN_PATTERN =
-  /^(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|y|yr|yrs|year|years)?$/i;
+  /^((?:\d+(?:\.\d+)?)|(?:\.\d+))\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|y|yr|yrs|year|years)?$/i;
 
 export function isValidJwtExpiresIn(value: string): boolean {
   const trimmed = value.trim();
