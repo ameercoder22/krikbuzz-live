@@ -1,0 +1,29 @@
+# AI Notes
+
+Log of AI-assisted work, verification, and issues caught/fixed.
+
+## Milestone 1: Setup, Env, Models, Health, Auth, Matches
+- **Written:** Express + TypeScript workspace setup, Zod env validation (`BALL_RETENTION_HOURS` default `1`), Mongoose schemas (`User`, `Match`, `Ball`, `Prediction`, `ChatMessage`) with unique/query indexes, JWT + `bcryptjs` auth (`signup` forced to `fan`, admin seeded from env), `GET /api/health`, `GET /api/matches`, and 6 contract tests.
+- **Verified:** `npm run typecheck` and `vitest` contract suite (6/6 passing).
+- **Broke & Fixed:**
+  1. `mongodb-memory-server` failed in sandbox due to `EPERM` on the external `E:\dev-cache\mongoms` cache and an incomplete 7.0.24 download; resolved by using the cached `8.2.6` binary (`MONGOMS_VERSION=8.2.6`).
+  2. Test-only admin route mounted after `createApp()` hit the `/api` 404 catch-all; fixed by adding an optional `configureRoutes` hook in `createApp()` before the 404 handler.
+
+## Milestone 2: Scoring Engine, Simulator, Transactions, Reconcile, Retention, WS Replay
+- **Written:**
+  - Pure cricket scoring engine (`server/src/services/scoring.ts`) handling legal/illegal balls, extras, run rate, over/innings/cycle transitions, and prediction bucket scoring.
+  - Per-match async mutex (`server/src/services/lock.ts`), transactional simulator + atomic prediction scoring/voiding + startup/post-failure reconciliation (`reconcileMatchState` / `reconcileInsideLock`) + active-cycle-safe retention pruning (`server/src/services/simulator.ts`).
+  - `GET /api/matches/:id/balls` (with `truncated: true` and `oldestRetainedSeq` when `since < oldestRetainedSeq - 1`) and admin-only `POST /api/matches/:id/simulate` (`server/src/routes/matches.ts`).
+  - Native `ws` `MatchHub` (`server/src/services/realtime/hub.ts`) with batched replay, 30s replay timeout, live-only slow-socket cutoff, `resync` on pruned/ahead `since` or buffer overflow, and ordered buffer flush (`ball`, `score` + fresh snapshot, coalesced `leaderboard`, mid-replay `commentary`, `chat`).
+  - Unit tests (`server/tests/unit/scoring.test.ts`) covering extras, run rate, over rollover, all out mid-over, target chase, innings cap, and cycle rollover; plus `MongoMemoryReplSet` integration tests (`server/tests/contract/milestone2.test.ts`) covering transactions, unlocked parallel `executeBallTransaction` rejection, `INNINGS_MAX_OVERS=1` multi-cycle pruning, heartbeat dead-socket cleanup, and `LIVE`-only slow-socket cutoff.
+- **Verified:** `npm run typecheck` and full `vitest` suite (all unit + Milestone 1 + Milestone 2 tests passing with `MongoMemoryReplSet`).
+- **Broke & Fixed:**
+  - `ballInOver` previously counted all deliveries in the over (reaching `.7`, `.8` on wides/no-balls). Changed `ballInOver` to `legalBallsInOver + 1` in `scoring.ts` and removed the `deliveriesInOver` count query from `simulator.ts`, keeping `Ball.exists(...)` for prediction lock checks.
+  - Replaced `setInterval` in `startDemoSimulator` with recursive `setTimeout` + `NODE_ENV === 'test'` / `VITEST` guard so ticks cannot overlap and the simulator never auto-starts under Vitest.
+
+## PR #1 Review Fixes & Dependency Security Audit
+- **Accepted Dev-Only Audit Findings (deferred):** `vitest` (`2.1.9`), `tinypool`, `vite`, `vite-node`, `@vitest/mocker`, `esbuild`, `mongodb-memory-server`, and `mongodb-memory-server-core` are dev/test-only dependencies not bundled or executed in the production server runtime (`npm audit --omit=dev` excludes them). Fixing them requires breaking major upgrades (`vitest@5.x`, `mongodb-memory-server@12.x`), so they are accepted for now and tracked for a dedicated tooling upgrade.
+- **Production Audit Findings (tracked):** `mongoose@8.x` / transitive `mongodb@6.x` and `zod@3.x` require breaking major upgrades (`mongoose@9.x`, `zod@4.x`) to clear `npm audit --omit=dev`; not force-upgraded to avoid breaking schema/validation APIs before Milestone 3.
+  - Spreading a Mongoose subdocument (`{ ...m.innings1 }`) in `cloneSnapshot` copied Mongoose internal properties instead of plain numeric fields, causing `innings1.runs`/`wickets` to become `undefined`/`NaN`. Fixed by explicitly copying plain fields in `cloneSnapshot`.
+  - Ensured `reconcileInsideLock` never re-acquires `withMatchLock` so post-failure recovery inside the simulator lock cannot deadlock.
+  - Used `MongoMemoryReplSet` instead of standalone `MongoMemoryServer` so multi-document MongoDB transactions run in tests.
