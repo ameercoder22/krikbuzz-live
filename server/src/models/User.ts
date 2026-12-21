@@ -7,6 +7,7 @@ export interface PublicUser {
   email: string;
   name: string;
   role: UserRole;
+  tokenVersion: number;
 }
 
 export interface IUser extends Document {
@@ -14,6 +15,7 @@ export interface IUser extends Document {
   passwordHash: string;
   name: string;
   role: UserRole;
+  tokenVersion: number;
   createdAt: Date;
   updatedAt: Date;
   toPublic(): PublicUser;
@@ -43,6 +45,11 @@ const userSchema = new Schema<IUser>(
       default: 'fan',
       required: true,
     },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      required: true,
+    },
   },
   { timestamps: true }
 );
@@ -53,6 +60,7 @@ userSchema.methods.toPublic = function toPublic(): PublicUser {
     email: this.email,
     name: this.name,
     role: this.role,
+    tokenVersion: this.tokenVersion ?? 0,
   };
 };
 

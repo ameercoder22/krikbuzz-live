@@ -39,7 +39,7 @@ export async function seedAdmin(options: SeedAdminOptions = {}): Promise<void> {
   // 1. Revoke any previously seeded admin whose email no longer matches ADMIN_EMAIL
   await User.updateMany(
     { role: 'admin', email: { $ne: email } },
-    { $set: { role: 'fan' } }
+    { $set: { role: 'fan' }, $inc: { tokenVersion: 1 } }
   );
 
   // 2. Provision target admin email safely
@@ -71,10 +71,11 @@ export async function seedAdmin(options: SeedAdminOptions = {}): Promise<void> {
     );
   }
 
-  // Explicit credential reset: invalidate the publicly registered password before promoting
+  // Explicit credential reset: invalidate the publicly registered password & prior tokens before promoting
   existing.passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
   existing.name = name;
   existing.role = 'admin';
+  existing.tokenVersion = (existing.tokenVersion ?? 0) + 1;
   await existing.save();
 }
 

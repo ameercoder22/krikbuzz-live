@@ -12,6 +12,7 @@ interface JwtPayload {
   email: string;
   name: string;
   role: UserRole;
+  tokenVersion?: number;
 }
 
 export function signAuthToken(user: PublicUser): string {
@@ -20,6 +21,7 @@ export function signAuthToken(user: PublicUser): string {
     email: user.email,
     name: user.name,
     role: user.role,
+    tokenVersion: user.tokenVersion ?? 0,
   };
   return jwt.sign(payload, env.JWT_SECRET, {
     expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
@@ -46,6 +48,7 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
       email: decoded.email,
       name: decoded.name,
       role: decoded.role,
+      tokenVersion: typeof decoded.tokenVersion === 'number' ? decoded.tokenVersion : -1,
     };
     next();
   } catch {
@@ -65,10 +68,14 @@ export function requireRole(...roles: UserRole[]) {
         return;
       }
 
-      // Admin-protected routes require BOTH the token role and the current stored DB role to be 'admin'
+      // Admin-protected routes require BOTH the token role and stored DB role to be 'admin',
+      // and tokenVersion must match the current stored version
       if (roles.includes('admin') && req.user.role === 'admin') {
-        const stored = await User.findById(req.user.id).select('role').lean<{ role: UserRole }>();
-        if (!stored || stored.role !== 'admin') {
+        const stored = await User.findById(req.user.id)
+          .select('role tokenVersion')
+          .lean<{ role: UserRole; tokenVersion?: number }>();
+        const storedVersion = stored?.tokenVersion ?? 0;
+        if (!stored || stored.role !== 'admin' || storedVersion !== req.user.tokenVersion) {
           res.status(403).json({ error: 'Insufficient permissions' });
           return;
         }
