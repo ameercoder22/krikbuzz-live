@@ -20,6 +20,10 @@ Log of AI-assisted work, verification, and issues caught/fixed.
 - **Broke & Fixed:**
   - `ballInOver` previously counted all deliveries in the over (reaching `.7`, `.8` on wides/no-balls). Changed `ballInOver` to `legalBallsInOver + 1` in `scoring.ts` and removed the `deliveriesInOver` count query from `simulator.ts`, keeping `Ball.exists(...)` for prediction lock checks.
   - Replaced `setInterval` in `startDemoSimulator` with recursive `setTimeout` + `NODE_ENV === 'test'` / `VITEST` guard so ticks cannot overlap and the simulator never auto-starts under Vitest.
+
+## PR #1 Review Fixes & Dependency Security Audit
+- **Accepted Dev-Only Audit Findings (deferred):** `vitest` (`2.1.9`), `tinypool`, `vite`, `vite-node`, `@vitest/mocker`, `esbuild`, `mongodb-memory-server`, and `mongodb-memory-server-core` are dev/test-only dependencies not bundled or executed in the production server runtime (`npm audit --omit=dev` excludes them). Fixing them requires breaking major upgrades (`vitest@5.x`, `mongodb-memory-server@12.x`), so they are accepted for now and tracked for a dedicated tooling upgrade.
+- **Production Audit Findings (tracked):** `mongoose@8.x` / transitive `mongodb@6.x` and `zod@3.x` require breaking major upgrades (`mongoose@9.x`, `zod@4.x`) to clear `npm audit --omit=dev`; not force-upgraded to avoid breaking schema/validation APIs before Milestone 3.
   - Spreading a Mongoose subdocument (`{ ...m.innings1 }`) in `cloneSnapshot` copied Mongoose internal properties instead of plain numeric fields, causing `innings1.runs`/`wickets` to become `undefined`/`NaN`. Fixed by explicitly copying plain fields in `cloneSnapshot`.
   - Ensured `reconcileInsideLock` never re-acquires `withMatchLock` so post-failure recovery inside the simulator lock cannot deadlock.
   - Used `MongoMemoryReplSet` instead of standalone `MongoMemoryServer` so multi-document MongoDB transactions run in tests.
