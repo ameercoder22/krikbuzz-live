@@ -50,7 +50,9 @@ A mobile-first, real-time cricket match centre with ordered WebSocket replay-to-
 - **Single-Instance Requirement:** The in-process per-match mutex (`withMatchLock`) serializes ball generation, prediction checks, reconciliation, and retention pruning. A MongoDB-backed simulator lease with a monotonically increasing fencing token (`SimulatorLease`) protects against brief two-instance overlap during rolling deploys, but normal operation relies on running **a single server instance**.
 - **Atomic Sequencing:** Every delivery verifies the active simulator lease, inserts a `Ball`, updates `Match`, and scores/voids `Prediction`s inside a single MongoDB transaction. Startup and post-failure reconciliation (`reconcileMatchState` / `reconcileInsideLock`) repairs `Match` if it ever falls behind active-cycle `Ball`s without ever lowering or reusing `seq`.
 - **Ordered Replay-to-Live (`/ws?matchId=<id>&since=<seq>`):** Sockets register in `REPLAYING` state before querying MongoDB, receive `resync` if `since < oldestRetainedSeq - 1` or `since > match.seq`, replay retained balls in batches, flush buffered live events (`ball`, `score`, coalesced `leaderboard`, `commentary`, `chat`) without duplicates, and transition to `LIVE`.
-- **Known Limitation:** Innings and cycle transitions are instant. If an innings ends early (all out or target chased), the prediction window for `innings 2, over 1` (or `cycle + 1, over 1`) never opens for that transition.
+- **Known Limitations:**
+  - Innings and cycle transitions are instant. If an innings ends early (all out or target chased), the prediction window for `innings 2, over 1` (or `cycle + 1, over 1`) never opens for that transition.
+  - During a rolling deploy handover, an outgoing owner may still purge expired, completed cycles.
 
 ## Deploying on Render Free
 
