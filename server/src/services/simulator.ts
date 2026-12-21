@@ -61,80 +61,162 @@ export async function commitTransactionWithRetry(
   }
 }
 
+export interface ReconcileOptions {
+  maxOvers?: number;
+  lease?: Pick<LeaseInfo, 'ownerId' | 'fencingToken'>;
+  beforeWrite?: () => Promise<void>;
+}
+
 /**
  * Reconciles Match state against active-cycle balls without acquiring the mutex.
  * Must only be called when already holding withMatchLock(matchId).
+ *
+ * Uses a MongoDB transaction with:
+ * - conditional SimulatorLease fencing write (when lease is provided), and
+ * - conditional Match update on the seq that was read (never lowers seq or rolls back state).
  */
 export async function reconcileInsideLock(
   matchId: string,
-  maxOvers = env.INNINGS_MAX_OVERS
+  maxOversOrOptions: number | ReconcileOptions = env.INNINGS_MAX_OVERS
 ): Promise<boolean> {
-  const match = await Match.findById(matchId);
-  if (!match) return false;
+  const opts: ReconcileOptions =
+    typeof maxOversOrOptions === 'number'
+      ? { maxOvers: maxOversOrOptions }
+      : maxOversOrOptions;
+  const maxOvers = opts.maxOvers ?? env.INNINGS_MAX_OVERS;
 
-  const latestBall = await Ball.findOne({
-    matchId,
-    cycle: { $gte: match.cycle },
-  })
-    .sort({ seq: -1 })
-    .lean<IBall>();
+  let attempt = 0;
+  while (attempt <= MAX_TX_RETRIES) {
+    attempt += 1;
+    const session = await mongoose.startSession();
+    try {
+      session.startTransaction();
 
-  if (!latestBall || latestBall.seq <= match.seq) {
-    return false;
-  }
+      if (opts.lease) {
+        const now = new Date();
+        const verifiedLease = await SimulatorLease.findOneAndUpdate(
+          {
+            _id: matchId,
+            ownerId: opts.lease.ownerId,
+            fencingToken: opts.lease.fencingToken,
+            expiresAt: { $gt: now },
+          },
+          { $set: { updatedAt: now } },
+          { session, new: true }
+        );
+        if (!verifiedLease) {
+          throw new LeaseNotHeldError(
+            matchId,
+            'Cannot reconcile Match without active simulator lease'
+          );
+        }
+      }
 
-  const cycleBalls = await Ball.find({
-    matchId,
-    cycle: latestBall.cycle,
-  })
-    .sort({ seq: 1 })
-    .lean<IBall[]>();
+      const match = await Match.findById(matchId).session(session);
+      if (!match) {
+        await session.abortTransaction();
+        return false;
+      }
 
-  let state = createFreshCycleState(match, latestBall.cycle);
+      const latestBall = await Ball.findOne({
+        matchId,
+        cycle: { $gte: match.cycle },
+      })
+        .sort({ seq: -1 })
+        .session(session)
+        .lean<IBall>();
 
-  for (const ball of cycleBalls) {
-    state.seq = ball.seq - 1;
-    const applied = applyDelivery(
-      state,
-      {
-        batterRuns: ball.batterRuns,
-        extraRuns: ball.extraRuns,
-        extraType: ball.extraType,
-        wicket: ball.wicket,
-        wicketKind: ball.wicketKind,
-      },
-      maxOvers
-    );
-    state = applied.nextState;
-    state.seq = ball.seq;
-  }
+      if (!latestBall || latestBall.seq <= match.seq) {
+        await session.abortTransaction();
+        return false;
+      }
 
-  await Match.updateOne(
-    { _id: matchId },
-    {
-      $set: {
-        status: state.status,
-        seq: latestBall.seq,
-        cycle: state.cycle,
-        innings: state.innings,
-        over: state.over,
-        legalBallsInOver: state.legalBallsInOver,
-        currentOverRuns: state.currentOverRuns,
-        battingTeam: state.battingTeam,
-        bowlingTeam: state.bowlingTeam,
-        innings1: state.innings1,
-        innings2: state.innings2,
-        striker: state.striker,
-        nonStriker: state.nonStriker,
-        bowler: state.bowler,
-        batterStats: state.batterStats,
-        bowlerStats: state.bowlerStats,
-        target: state.target,
-      },
+      const cycleBalls = await Ball.find({
+        matchId,
+        cycle: latestBall.cycle,
+      })
+        .sort({ seq: 1 })
+        .session(session)
+        .lean<IBall[]>();
+
+      let state = createFreshCycleState(match, latestBall.cycle);
+
+      for (const ball of cycleBalls) {
+        state.seq = ball.seq - 1;
+        const applied = applyDelivery(
+          state,
+          {
+            batterRuns: ball.batterRuns,
+            extraRuns: ball.extraRuns,
+            extraType: ball.extraType,
+            wicket: ball.wicket,
+            wicketKind: ball.wicketKind,
+          },
+          maxOvers
+        );
+        state = applied.nextState;
+        state.seq = ball.seq;
+      }
+
+      if (opts.beforeWrite) {
+        await opts.beforeWrite();
+      }
+
+      // Conditional update on the seq that was read; never lower seq or roll back newer state
+      const updated = await Match.findOneAndUpdate(
+        { _id: matchId, seq: match.seq },
+        {
+          $set: {
+            status: state.status,
+            seq: latestBall.seq,
+            cycle: state.cycle,
+            innings: state.innings,
+            over: state.over,
+            legalBallsInOver: state.legalBallsInOver,
+            currentOverRuns: state.currentOverRuns,
+            battingTeam: state.battingTeam,
+            bowlingTeam: state.bowlingTeam,
+            innings1: state.innings1,
+            innings2: state.innings2,
+            striker: state.striker,
+            nonStriker: state.nonStriker,
+            bowler: state.bowler,
+            batterStats: state.batterStats,
+            bowlerStats: state.bowlerStats,
+            target: state.target,
+          },
+        },
+        { session, new: true }
+      );
+
+      if (!updated) {
+        await session.abortTransaction();
+        if (attempt <= MAX_TX_RETRIES) {
+          continue;
+        }
+        return false;
+      }
+
+      await commitTransactionWithRetry(session);
+      return true;
+    } catch (err) {
+      if (session.inTransaction()) {
+        await session.abortTransaction();
+      }
+      if (err instanceof LeaseNotHeldError) {
+        throw err;
+      }
+      if (isTransientTxError(err) && attempt <= MAX_TX_RETRIES) {
+        await new Promise((r) => setTimeout(r, 20 * attempt));
+        continue;
+      }
+      throw err;
+    } finally {
+      await session.endSession();
     }
-  );
+  }
 
-  return true;
+  return false;
 }
 
 /**
@@ -142,9 +224,9 @@ export async function reconcileInsideLock(
  */
 export async function reconcileMatchState(
   matchId: string,
-  maxOvers = env.INNINGS_MAX_OVERS
+  maxOversOrOptions: number | ReconcileOptions = env.INNINGS_MAX_OVERS
 ): Promise<boolean> {
-  return withMatchLock(matchId, () => reconcileInsideLock(matchId, maxOvers));
+  return withMatchLock(matchId, () => reconcileInsideLock(matchId, maxOversOrOptions));
 }
 
 export interface SimulateBallOptions {
@@ -284,11 +366,22 @@ export async function executeBallTransaction(
       if (session.inTransaction()) {
         await session.abortTransaction();
       }
+      if (err instanceof LeaseNotHeldError) {
+        // Authority lost: never run reconcile or write a Match snapshot
+        throw err;
+      }
       if (isTransientTxError(err) && attempt <= maxRetries) {
         await new Promise((r) => setTimeout(r, 20 * attempt));
         continue;
       }
-      await reconcileInsideLock(matchId, maxOvers);
+      // Only reconcile under the active lease if one was required; never write Match after authority loss
+      try {
+        await reconcileInsideLock(matchId, { maxOvers, lease: options.lease });
+      } catch (reconcileErr) {
+        if (!(reconcileErr instanceof LeaseNotHeldError)) {
+          console.error('Post-failure reconcile error:', reconcileErr);
+        }
+      }
       throw err;
     } finally {
       await session.endSession();
@@ -439,6 +532,7 @@ export class SimulatorRunner {
   private running = false;
   private currentLease: LeaseInfo | null = null;
   private ballTimer: NodeJS.Timeout | null = null;
+  private tickInFlight = false;
   private renewTimer: NodeJS.Timeout | null = null;
   private pruneTimer: NodeJS.Timeout | null = null;
 
@@ -536,6 +630,7 @@ export class SimulatorRunner {
           } else {
             const acquired = await this.tryAcquire();
             if (acquired) {
+              await reconcileMatchState(this.matchId, { lease: acquired });
               this.ensureBallTimerRunning();
             }
           }
@@ -564,11 +659,14 @@ export class SimulatorRunner {
       }, this.pruneIntervalMs);
     };
 
-    // Attempt immediate acquisition, then start periodic renewal/standby & prune loops
+    // Attempt immediate acquisition, then reconcile under lease before starting ticks
     void this.tryAcquire()
-      .then((acquired) => {
+      .then(async (acquired) => {
         if (acquired && this.running) {
-          this.ensureBallTimerRunning();
+          await reconcileMatchState(this.matchId, { lease: acquired });
+          if (this.running) {
+            this.ensureBallTimerRunning();
+          }
         }
       })
       .catch((err) => {
@@ -594,25 +692,32 @@ export class SimulatorRunner {
   }
 
   private ensureBallTimerRunning(): void {
-    if (!this.running || this.ballTimer) return;
+    // An in-flight tick is already part of an active chain; never start a second chain
+    if (!this.running || this.ballTimer || this.tickInFlight) return;
     const scheduleNextBall = () => {
-      if (!this.running || !this.getActiveLease()) {
-        this.ballTimer = null;
+      if (!this.running || !this.getActiveLease() || this.ballTimer || this.tickInFlight) {
         return;
       }
       this.ballTimer = setTimeout(async () => {
         this.ballTimer = null;
         if (!this.running || !this.getActiveLease()) return;
+        this.tickInFlight = true;
+        let lostLease = false;
         try {
           await this.tickOnce();
         } catch (err) {
           if (err instanceof LeaseNotHeldError) {
+            lostLease = true;
             console.warn('Simulator tick skipped: lease no longer held');
-            return;
+          } else {
+            console.error('Simulator tick error:', err);
           }
-          console.error('Simulator tick error:', err);
+        } finally {
+          this.tickInFlight = false;
         }
-        scheduleNextBall();
+        if (!lostLease) {
+          scheduleNextBall();
+        }
       }, this.ballIntervalMs);
     };
     scheduleNextBall();

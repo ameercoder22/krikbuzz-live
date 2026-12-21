@@ -17,7 +17,10 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
 async function main() {
   await connectDb(env.MONGO_URI);
   await seedInitialData();
-  await reconcileMatchState('demo');
+  const initialLease = await demoSimulator.tryAcquire();
+  if (initialLease) {
+    await reconcileMatchState('demo', { lease: initialLease });
+  }
 
   const app = createApp();
   const server = http.createServer(app);
