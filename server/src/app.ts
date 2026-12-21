@@ -8,7 +8,7 @@ import { authRouter } from './routes/auth.js';
 import { matchesRouter } from './routes/matches.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_CLIENT_DIST_DIR = path.resolve(__dirname, '../../../client/dist');
+export const DEFAULT_CLIENT_DIST_DIR = path.resolve(__dirname, '../../client/dist');
 
 export function createApp(
   configureRoutes?: (app: express.Express) => void,
