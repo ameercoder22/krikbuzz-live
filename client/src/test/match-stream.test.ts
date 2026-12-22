@@ -1,0 +1,250 @@
+import { renderHook, act } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  applyWsMessage,
+  createInitialMatchStreamState,
+  getReconnectSince,
+} from '../lib/matchStream';
+import { useMatchSocket, type WebSocketLike } from '../hooks/useMatchSocket';
+import type { SerializedBall, SerializedMatch } from '../types/api';
+
+function makeMatch(overrides: Partial<SerializedMatch> = {}): SerializedMatch {
+  return {
+    id: 'demo',
+    title: 'India vs Australia — Live Demo T20',
+    status: 'live',
+    seq: 10,
+    cycle: 1,
+    innings: 1,
+    over: 2,
+    legalBallsInOver: 4,
+    currentOverRuns: 9,
+    teamA: 'India',
+    teamB: 'Australia',
+    battingTeam: 'India',
+    bowlingTeam: 'Australia',
+    innings1: { runs: 15, wickets: 0, legalBalls: 10, oversDisplay: '1.4', runRate: 9 },
+    innings2: { runs: 0, wickets: 0, legalBalls: 0, oversDisplay: '0.0', runRate: 0 },
+    striker: 'R. Sharma',
+    nonStriker: 'V. Kohli',
+    bowler: 'M. Starc',
+    batterStats: [{ name: 'R. Sharma', runs: 10, balls: 6, fours: 1, sixes: 0, out: false }],
+    bowlerStats: [{ name: 'M. Starc', legalBalls: 4, runsConceded: 9, wickets: 0 }],
+    target: null,
+    oldestRetainedSeq: 1,
+    updatedAt: '2026-12-22T08:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeBall(overrides: Partial<SerializedBall> = {}): SerializedBall {
+  return {
+    type: 'ball',
+    matchId: 'demo',
+    seq: 1,
+    cycle: 1,
+    innings: 1,
+    over: 1,
+    ballInOver: 1,
+    batter: 'R. Sharma',
+    bowler: 'M. Starc',
+    batterRuns: 1,
+    extraRuns: 0,
+    extraType: 'none',
+    wicket: false,
+    wicketKind: null,
+    legal: true,
+    commentary: null,
+    timestamp: '2026-12-22T08:00:00.000Z',
+    ...overrides,
+  };
+}
+
+class FakeWebSocket implements WebSocketLike {
+  readyState = 0;
+  url: string;
+  onopen: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  closed = false;
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  emitOpen() {
+    this.readyState = 1;
+    this.onopen?.(new Event('open'));
+  }
+
+  emitMessage(data: unknown) {
+    this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(data) }));
+  }
+
+  emitClose(code = 1006) {
+    this.readyState = 3;
+    this.onclose?.(new CloseEvent('close', { code }));
+  }
+
+  close() {
+    this.closed = true;
+    this.readyState = 3;
+  }
+}
+
+describe('matchStream reducer', () => {
+  it('deduplicates balls by seq and keeps them in strictly ascending order', () => {
+    let state = createInitialMatchStreamState(makeMatch({ seq: 3 }));
+    expect(getReconnectSince(state)).toBe(0);
+
+    state = applyWsMessage(state, makeBall({ seq: 1, over: 1, ballInOver: 1 }));
+    state = applyWsMessage(state, makeBall({ seq: 1, over: 1, ballInOver: 1, batterRuns: 6 })); // duplicate
+    state = applyWsMessage(state, makeBall({ seq: 2, over: 1, ballInOver: 2, batterRuns: 4 }));
+    state = applyWsMessage(state, makeBall({ seq: 2, over: 1, ballInOver: 2 })); // duplicate
+    state = applyWsMessage(state, makeBall({ seq: 3, over: 1, ballInOver: 3, wicket: true }));
+
+    expect(state.balls.map((b) => b.seq)).toEqual([1, 2, 3]);
+    expect(state.balls[0].batterRuns).toBe(1); // original kept
+    expect(getReconnectSince(state)).toBe(3);
+  });
+
+  it('handles resync followed by retained ball replay without dropping balls', () => {
+    let state = createInitialMatchStreamState(makeMatch({ seq: 5 }));
+    state = applyWsMessage(state, makeBall({ seq: 1 }));
+    state = applyWsMessage(state, makeBall({ seq: 2 }));
+
+    // Server prunes history; oldestRetainedSeq is now 50, match.seq is 52
+    state = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 52,
+      match: makeMatch({ seq: 52, oldestRetainedSeq: 50, cycle: 2 }),
+    });
+
+    expect(state.hasResynced).toBe(true);
+    expect(state.resyncCount).toBe(1);
+    expect(state.balls).toHaveLength(0);
+    expect(getReconnectSince(state)).toBe(49);
+
+    // Retained balls 50..52 arrive right after resync
+    state = applyWsMessage(state, makeBall({ seq: 50, cycle: 2 }));
+    state = applyWsMessage(state, makeBall({ seq: 51, cycle: 2 }));
+    state = applyWsMessage(state, makeBall({ seq: 52, cycle: 2 }));
+
+    expect(state.balls.map((b) => b.seq)).toEqual([50, 51, 52]);
+    expect(getReconnectSince(state)).toBe(52);
+  });
+
+  it('updates commentary in place without adding a duplicate ball', () => {
+    let state = createInitialMatchStreamState(makeMatch({ seq: 1 }));
+    state = applyWsMessage(state, makeBall({ seq: 1, commentary: null }));
+    state = applyWsMessage(state, {
+      type: 'commentary',
+      matchId: 'demo',
+      seq: 1,
+      commentary: 'Crisp drive through cover.',
+    });
+
+    expect(state.balls).toHaveLength(1);
+    expect(state.balls[0].commentary).toBe('Crisp drive through cover.');
+  });
+
+  it('does not roll back score snapshot to an older seq within the same cycle', () => {
+    let state = createInitialMatchStreamState(
+      makeMatch({
+        seq: 10,
+        innings1: { runs: 25, wickets: 1, legalBalls: 10, oversDisplay: '1.4', runRate: 15 },
+      })
+    );
+
+    state = applyWsMessage(state, {
+      type: 'score',
+      matchId: 'demo',
+      seq: 8,
+      match: makeMatch({
+        seq: 8,
+        innings1: { runs: 18, wickets: 0, legalBalls: 8, oversDisplay: '1.2', runRate: 13.5 },
+      }),
+    });
+
+    expect(state.match?.seq).toBe(10);
+    expect(state.match?.innings1.runs).toBe(25);
+  });
+
+  it('resets visible ball list on cycle rollover while preserving monotonic seq', () => {
+    let state = createInitialMatchStreamState(makeMatch({ seq: 60, cycle: 1 }));
+    state = applyWsMessage(state, makeBall({ seq: 60, cycle: 1 }));
+    state = applyWsMessage(state, makeBall({ seq: 61, cycle: 2, innings: 1, over: 1, ballInOver: 1 }));
+
+    expect(state.activeCycle).toBe(2);
+    expect(state.balls.map((b) => b.seq)).toEqual([61]);
+    expect(getReconnectSince(state)).toBe(61);
+  });
+});
+
+describe('useMatchSocket reconnect & replay', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reconnects with since=<lastBallSeq> and replays missed balls without duplicates', () => {
+    const sockets: FakeWebSocket[] = [];
+    const factory = (url: string) => {
+      const ws = new FakeWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    };
+
+    const { result } = renderHook(() =>
+      useMatchSocket({
+        matchId: 'demo',
+        initialMatch: makeMatch({ seq: 2 }),
+        wsFactory: factory,
+        buildUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`,
+      })
+    );
+
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].url).toBe('ws://test/ws?matchId=demo&since=0');
+
+    act(() => {
+      sockets[0].emitOpen();
+      sockets[0].emitMessage(makeBall({ seq: 1 }));
+      sockets[0].emitMessage(makeBall({ seq: 2 }));
+    });
+
+    expect(result.current.connectionStatus).toBe('live');
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1, 2]);
+
+    // Drop connection (simulating rolling deploy 1001 or network loss)
+    act(() => {
+      sockets[0].emitClose(1001);
+    });
+    expect(result.current.connectionStatus).toBe('reconnecting');
+
+    // Backoff fires after 1000 ms
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].url).toBe('ws://test/ws?matchId=demo&since=2');
+
+    // Server replays seq 2 (duplicate) and missed seq 3, 4
+    act(() => {
+      sockets[1].emitOpen();
+      sockets[1].emitMessage(makeBall({ seq: 2 }));
+      sockets[1].emitMessage(makeBall({ seq: 3 }));
+      sockets[1].emitMessage(makeBall({ seq: 4 }));
+    });
+
+    expect(result.current.connectionStatus).toBe('live');
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1, 2, 3, 4]);
+    expect(result.current.stream.lastBallSeq).toBe(4);
+  });
+});
