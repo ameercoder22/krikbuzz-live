@@ -313,6 +313,16 @@ export function DashboardPage({
                   key={m.id}
                   href={`/matches/${encodeURIComponent(m.id)}`}
                   onClick={(e) => {
+                    if (
+                      e.defaultPrevented ||
+                      e.metaKey ||
+                      e.ctrlKey ||
+                      e.shiftKey ||
+                      e.altKey ||
+                      e.button !== 0
+                    ) {
+                      return;
+                    }
                     e.preventDefault();
                     onOpenMatch(m.id);
                   }}

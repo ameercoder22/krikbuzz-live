@@ -98,6 +98,7 @@ export function useMatchSocket({
   const applyExternalSnapshot = useCallback((match: SerializedMatch) => {
     setStream((prev) => {
       const next = applyMatchSnapshot(prev, match);
+      if (next === prev) return prev;
       streamRef.current = next;
       return next;
     });
@@ -119,29 +120,12 @@ export function useMatchSocket({
     let attempt = 0;
     let activeSocket: WebSocketLike | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let livePromoteTimer: ReturnType<typeof setTimeout> | null = null;
 
     function clearTimers() {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      if (livePromoteTimer !== null) {
-        clearTimeout(livePromoteTimer);
-        livePromoteTimer = null;
-      }
-    }
-
-    function scheduleLivePromote() {
-      if (livePromoteTimer !== null) {
-        clearTimeout(livePromoteTimer);
-      }
-      // After open and brief burst of replayed messages settles, mark connection LIVE.
-      livePromoteTimer = setTimeout(() => {
-        if (!disposed) {
-          setConnectionStatus('live');
-        }
-      }, 150);
     }
 
     function connect() {
@@ -167,7 +151,6 @@ export function useMatchSocket({
         setReconnectAttempt(0);
         setLastError(null);
         setConnectionStatus('replaying');
-        scheduleLivePromote();
       };
 
       socket.onmessage = (event: MessageEvent) => {
@@ -191,13 +174,8 @@ export function useMatchSocket({
 
         if (parsed.type === 'resync') {
           setConnectionStatus('replaying');
-          scheduleLivePromote();
-        } else if (parsed.type === 'score' || parsed.type === 'ball') {
+        } else if (parsed.type === 'live') {
           setConnectionStatus('live');
-          if (livePromoteTimer !== null) {
-            clearTimeout(livePromoteTimer);
-            livePromoteTimer = null;
-          }
         }
       };
 

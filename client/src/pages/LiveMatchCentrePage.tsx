@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, triggerSimulateBall } from '../lib/api';
 import {
   formatEconomy,
@@ -92,6 +92,24 @@ export function LiveMatchCentrePage({
     null
   );
 
+  const isMountedRef = useRef(true);
+  const activeMatchIdRef = useRef(matchId);
+  const simRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeMatchIdRef.current = matchId;
+    simRequestIdRef.current += 1;
+    setSimulating(false);
+    setSimFeedback(null);
+  }, [matchId]);
+
   const match = stream.match;
   const balls = stream.balls;
 
@@ -129,23 +147,41 @@ export function LiveMatchCentrePage({
 
   async function handleSimulate() {
     if (!token || !match) return;
+    const targetMatchId = match.id;
+    const reqId = ++simRequestIdRef.current;
     setSimulating(true);
     setSimFeedback(null);
     try {
-      const res = await triggerSimulateBall(match.id, token);
+      const res = await triggerSimulateBall(targetMatchId, token);
+      if (
+        !isMountedRef.current ||
+        activeMatchIdRef.current !== targetMatchId ||
+        simRequestIdRef.current !== reqId
+      ) {
+        return;
+      }
       onMatchUpdated(res.match);
       setSimFeedback({
         kind: 'ok',
         message: `Delivered seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}).`,
       });
     } catch (err) {
+      if (
+        !isMountedRef.current ||
+        activeMatchIdRef.current !== targetMatchId ||
+        simRequestIdRef.current !== reqId
+      ) {
+        return;
+      }
       if (err instanceof ApiError) {
         setSimFeedback({ kind: 'error', message: err.message });
       } else {
         setSimFeedback({ kind: 'error', message: 'Failed to trigger delivery.' });
       }
     } finally {
-      setSimulating(false);
+      if (isMountedRef.current && simRequestIdRef.current === reqId) {
+        setSimulating(false);
+      }
     }
   }
 

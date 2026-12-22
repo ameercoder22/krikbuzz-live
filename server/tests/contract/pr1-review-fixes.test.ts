@@ -285,14 +285,15 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
       await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 1 } });
       const { ws, messages } = await connectWsAndCollect(
         `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
-        4
+        5
       );
-      // Batch 1 sends ball 1, ball 2; batch 2 detects gap (expected 3, got 4) -> sends resync + ball 4
-      expect(messages.map((m) => m.type)).toEqual(['ball', 'ball', 'resync', 'ball']);
+      // Batch 1 sends ball 1, ball 2; batch 2 detects gap (expected 3, got 4) -> sends resync + ball 4 + live
+      expect(messages.map((m) => m.type)).toEqual(['ball', 'ball', 'resync', 'ball', 'live']);
       expect(messages[0].seq).toBe(1);
       expect(messages[1].seq).toBe(2);
       expect(messages[2].seq).toBe(4);
       expect(messages[3].seq).toBe(4);
+      expect(messages[4].seq).toBe(4);
       ws.close();
     } finally {
       hub.close();
@@ -338,11 +339,11 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     const normalPort = (normalServer.address() as { port: number }).port;
 
     try {
-      // Expect: ball(1), score(buffered seq=1), score(fresh seq=1), ball(2), score(newer seq=2) = 5
+      // Expect: ball(1), score(buffered seq=1), score(fresh seq=1), ball(2), score(newer seq=2), live(seq=2) = 6
       // Stale score(seq=1) buffered during final snapshot query must be discarded!
       const collect = connectWsAndCollect(
         `ws://127.0.0.1:${normalPort}/ws?matchId=demo&since=0`,
-        5
+        6
       );
       await normalReplayEntered;
 
@@ -397,6 +398,7 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
         'score:1',
         'ball:2',
         'score:2',
+        'live:2',
       ]);
       ws.close();
     } finally {
@@ -443,10 +445,10 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     const overflowPort = (overflowServer.address() as { port: number }).port;
 
     try {
-      // Expect: ball(1), ball(2), resync(seq=2), ball(3), score(3) = 5 (stale score(seq=2) discarded!)
+      // Expect: ball(1), ball(2), resync(seq=2), ball(3), score(3), live(3) = 6 (stale score(seq=2) discarded!)
       const collect = connectWsAndCollect(
         `ws://127.0.0.1:${overflowPort}/ws?matchId=demo&since=0`,
-        5
+        6
       );
       await overflowReplayEntered;
 
@@ -507,6 +509,7 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
         'resync:2',
         'ball:3',
         'score:3',
+        'live:3',
       ]);
       ws.close();
     } finally {
@@ -531,22 +534,23 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
 
     try {
       // Batch 1 sends ball 1, ball 2; batch 2 sees gap (seq 4 instead of 3) with maxResyncRetries=0:
-      // must NOT send gapped ball 4, must send final resync(seq=4), then go LIVE and receive ball 5
+      // must NOT send gapped ball 4, must send final resync(seq=4), emit live(seq=4), then receive ball 5
       const collect = connectWsAndCollect(
         `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
-        4
+        5
       );
       await new Promise((r) => setTimeout(r, 80));
       await simulateNextBall('demo', { delivery: ONE_RUN, hub });
 
       const { ws, messages } = await collect;
       const nonScore = messages.filter((m) => m.type !== 'score');
-      expect(nonScore.map((m) => m.type)).toEqual(['ball', 'ball', 'resync', 'ball']);
+      expect(nonScore.map((m) => m.type)).toEqual(['ball', 'ball', 'resync', 'live', 'ball']);
       expect(nonScore[0].seq).toBe(1);
       expect(nonScore[1].seq).toBe(2);
       expect(nonScore[2]).toMatchObject({ type: 'resync', seq: 4 });
+      expect(nonScore[3]).toMatchObject({ type: 'live', seq: 4 });
       // Ball 4 (gapped batch) was NOT sent; live ball 5 was delivered after going LIVE
-      expect(nonScore[3]).toMatchObject({ type: 'ball', seq: 5 });
+      expect(nonScore[4]).toMatchObject({ type: 'ball', seq: 5 });
       ws.close();
     } finally {
       hub.close();
@@ -1217,5 +1221,459 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     expect(verifySpy).toHaveBeenCalledTimes(3);
     expect(hub.hasBroadcastGap('demo')).toBe(true);
     expect(hub.getLastBroadcastSeq('demo')).toBe(0);
+  });
+
+  // --- PR #2 REVIEW FIX: REPLAY-COMPLETION 'live' BOUNDARY ---
+  it('PR2-1: emits live boundary with authoritative match snapshot after quiet replay and up-to-date reconnect', async () => {
+    for (let i = 0; i < 5; i++) {
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+    }
+
+    const hub = new MatchHub({ batchSize: 2 });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // Quiet reconnect replay (since=2 -> balls 3, 4, 5 then live with seq=5 match snapshot)
+      const quietConn = await connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=2`,
+        4
+      );
+      expect(quietConn.messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:3',
+        'ball:4',
+        'ball:5',
+        'live:5',
+      ]);
+      expect(quietConn.messages[3].match).toMatchObject({
+        id: 'demo',
+        seq: 5,
+        innings1: { runs: 5 },
+      });
+      quietConn.ws.close();
+
+      // Already up-to-date reconnect (since=5 -> immediately emits live with authoritative snapshot)
+      const caughtUpConn = await connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=5`,
+        1
+      );
+      expect(caughtUpConn.messages[0]).toMatchObject({
+        type: 'live',
+        matchId: 'demo',
+        seq: 5,
+        match: { id: 'demo', seq: 5, innings1: { runs: 5 } },
+      });
+      caughtUpConn.ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('PR2-2: overflow handoff emits resync, drains newer buffered ball/score, and sends live boundary with latest snapshot', async () => {
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    let signalReplayEntered!: () => void;
+    const replayEntered = new Promise<void>((r) => {
+      signalReplayEntered = r;
+    });
+    let releaseReplay!: () => void;
+    const replayGate = new Promise<void>((r) => {
+      releaseReplay = r;
+    });
+
+    let signalSnapshotEntered!: () => void;
+    const snapshotEntered = new Promise<void>((r) => {
+      signalSnapshotEntered = r;
+    });
+    let releaseSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((r) => {
+      releaseSnapshot = r;
+    });
+
+    const hub = new MatchHub({
+      maxReplayBuffer: 2,
+      beforeReplayQuery: async () => {
+        signalReplayEntered();
+        await replayGate;
+      },
+      beforeFinalSnapshotQuery: async () => {
+        signalSnapshotEntered();
+        await snapshotGate;
+      },
+    });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
+        6
+      );
+      await replayEntered;
+
+      // Trigger overflow (> maxReplayBuffer=2)
+      for (let i = 1; i <= 3; i++) {
+        hub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: `ov-${i}`,
+          userId: 'u1',
+          userName: 'Fan',
+          text: `overflow-${i}`,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      releaseReplay();
+
+      await snapshotEntered;
+      const mSnap2 = serializeMatch((await Match.findById('demo').lean())!);
+      const mSnap3 = {
+        ...mSnap2,
+        seq: 3,
+        innings1: { ...mSnap2.innings1, runs: 3, legalBalls: 3, oversDisplay: '0.3', runRate: 6 },
+      };
+      hub.broadcast('demo', {
+        type: 'ball',
+        matchId: 'demo',
+        seq: 3,
+        cycle: 1,
+        innings: 1,
+        over: 1,
+        ballInOver: 3,
+        batter: 'R. Sharma',
+        bowler: 'M. Starc',
+        batterRuns: 1,
+        extraRuns: 0,
+        extraType: 'none',
+        wicket: false,
+        wicketKind: null,
+        legal: true,
+        commentary: null,
+        timestamp: new Date().toISOString(),
+      });
+      hub.broadcast('demo', {
+        type: 'score',
+        matchId: 'demo',
+        seq: 3,
+        match: mSnap3,
+      });
+      releaseSnapshot();
+
+      const { ws, messages } = await collect;
+      expect(messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:1',
+        'ball:2',
+        'resync:2',
+        'ball:3',
+        'score:3',
+        'live:3',
+      ]);
+      expect(messages[5].match).toMatchObject({
+        id: 'demo',
+        seq: 3,
+        innings1: { runs: 3 },
+      });
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('PR2-3: normal handoff converges final snapshot when a newer ball arrives without its score during final snapshot fetch', async () => {
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    let signalReplayEntered!: () => void;
+    const replayEntered = new Promise<void>((r) => {
+      signalReplayEntered = r;
+    });
+    let releaseReplay!: () => void;
+    const replayGate = new Promise<void>((r) => {
+      releaseReplay = r;
+    });
+
+    let snapshotCalls = 0;
+    const hub = new MatchHub({
+      beforeReplayQuery: async () => {
+        signalReplayEntered();
+        await replayGate;
+      },
+      beforeFinalSnapshotQuery: async () => {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+          // Ball 2 arrives WITHOUT its score message while DB is still at seq=1
+          hub.broadcast('demo', {
+            type: 'ball',
+            matchId: 'demo',
+            seq: 2,
+            cycle: 1,
+            innings: 1,
+            over: 1,
+            ballInOver: 2,
+            batter: 'R. Sharma',
+            bowler: 'M. Starc',
+            batterRuns: 1,
+            extraRuns: 0,
+            extraType: 'none',
+            wicket: false,
+            wicketKind: null,
+            legal: true,
+            commentary: null,
+            timestamp: new Date().toISOString(),
+          });
+        } else if (snapshotCalls === 2) {
+          // Convergence retry sees authoritative DB Match at seq=2
+          await Match.updateOne(
+            { _id: 'demo' },
+            {
+              $set: {
+                seq: 2,
+                legalBallsInOver: 2,
+                currentOverRuns: 2,
+                'innings1.runs': 2,
+                'innings1.legalBalls': 2,
+                'innings1.oversDisplay': '0.2',
+                'innings1.runRate': 6,
+              },
+            }
+          );
+        }
+      },
+    });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // Expected: ball:1, score:1 (buffered), score:1 (fresh), ball:2 (drain2), live:2 (converged)
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
+        5
+      );
+      await replayEntered;
+
+      const mSnap1 = serializeMatch((await Match.findById('demo').lean())!);
+      hub.broadcast('demo', { type: 'score', matchId: 'demo', seq: 1, match: mSnap1 });
+      releaseReplay();
+
+      const { ws, messages } = await collect;
+      expect(snapshotCalls).toBe(2);
+      expect(messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:1',
+        'score:1',
+        'score:1',
+        'ball:2',
+        'live:2',
+      ]);
+      expect(messages[4].match).toMatchObject({
+        id: 'demo',
+        seq: 2,
+        innings1: { runs: 2, legalBalls: 2, oversDisplay: '0.2' },
+      });
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('PR2-4: overflow handoff converges final snapshot when a newer ball arrives without its score during resync snapshot fetch', async () => {
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    let signalReplayEntered!: () => void;
+    const replayEntered = new Promise<void>((r) => {
+      signalReplayEntered = r;
+    });
+    let releaseReplay!: () => void;
+    const replayGate = new Promise<void>((r) => {
+      releaseReplay = r;
+    });
+
+    let snapshotCalls = 0;
+    const hub = new MatchHub({
+      maxReplayBuffer: 2,
+      beforeReplayQuery: async () => {
+        signalReplayEntered();
+        await replayGate;
+      },
+      beforeFinalSnapshotQuery: async () => {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+          // Ball 3 arrives WITHOUT its score while DB is still at seq=2
+          hub.broadcast('demo', {
+            type: 'ball',
+            matchId: 'demo',
+            seq: 3,
+            cycle: 1,
+            innings: 1,
+            over: 1,
+            ballInOver: 3,
+            batter: 'R. Sharma',
+            bowler: 'M. Starc',
+            batterRuns: 1,
+            extraRuns: 0,
+            extraType: 'none',
+            wicket: false,
+            wicketKind: null,
+            legal: true,
+            commentary: null,
+            timestamp: new Date().toISOString(),
+          });
+        } else if (snapshotCalls === 2) {
+          await Match.updateOne(
+            { _id: 'demo' },
+            {
+              $set: {
+                seq: 3,
+                legalBallsInOver: 3,
+                currentOverRuns: 3,
+                'innings1.runs': 3,
+                'innings1.legalBalls': 3,
+                'innings1.oversDisplay': '0.3',
+                'innings1.runRate': 6,
+              },
+            }
+          );
+        }
+      },
+    });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // Expected: ball:1, ball:2, resync:2, ball:3, live:3 (converged)
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
+        5
+      );
+      await replayEntered;
+
+      for (let i = 1; i <= 3; i++) {
+        hub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: `ov-race-${i}`,
+          userId: 'u1',
+          userName: 'Fan',
+          text: `msg-${i}`,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      releaseReplay();
+
+      const { ws, messages } = await collect;
+      expect(snapshotCalls).toBe(2);
+      expect(messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:1',
+        'ball:2',
+        'resync:2',
+        'ball:3',
+        'live:3',
+      ]);
+      expect(messages[4].match).toMatchObject({
+        id: 'demo',
+        seq: 3,
+        innings1: { runs: 3, legalBalls: 3, oversDisplay: '0.3' },
+      });
+      ws.close();
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('PR2-5: closes socket with 1013 instead of emitting stale live snapshot if snapshot stays lagged past bounded retries', async () => {
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    let signalReplayEntered!: () => void;
+    const replayEntered = new Promise<void>((r) => {
+      signalReplayEntered = r;
+    });
+    let releaseReplay!: () => void;
+    const replayGate = new Promise<void>((r) => {
+      releaseReplay = r;
+    });
+
+    let wentLive = false;
+    let snapshotCalls = 0;
+    const hub = new MatchHub({
+      maxHandoffOverflowRetries: 1,
+      beforeReplayQuery: async () => {
+        signalReplayEntered();
+        await replayGate;
+      },
+      beforeFinalSnapshotQuery: async () => {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+          // Ball 2 sent without score while DB remains stuck at seq=1
+          hub.broadcast('demo', {
+            type: 'ball',
+            matchId: 'demo',
+            seq: 2,
+            cycle: 1,
+            innings: 1,
+            over: 1,
+            ballInOver: 2,
+            batter: 'R. Sharma',
+            bowler: 'M. Starc',
+            batterRuns: 1,
+            extraRuns: 0,
+            extraType: 'none',
+            wicket: false,
+            wicketKind: null,
+            legal: true,
+            commentary: null,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      },
+      onClientLive: () => {
+        wentLive = true;
+      },
+    });
+    const server = http.createServer(app);
+    hub.attach(server);
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+      const receivedTypes: string[] = [];
+      ws.on('message', (data) => {
+        const parsed = JSON.parse(data.toString()) as { type: string };
+        receivedTypes.push(parsed.type);
+      });
+
+      const closePromise = new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Socket did not close on lagged snapshot')), 3000);
+        ws.on('close', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+
+      await replayEntered;
+      const mSnap1 = serializeMatch((await Match.findById('demo').lean())!);
+      hub.broadcast('demo', { type: 'score', matchId: 'demo', seq: 1, match: mSnap1 });
+      releaseReplay();
+
+      expect(await closePromise).toBe(1013);
+      expect(snapshotCalls).toBe(2);
+      expect(wentLive).toBe(false);
+      expect(receivedTypes).not.toContain('live');
+    } finally {
+      hub.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });

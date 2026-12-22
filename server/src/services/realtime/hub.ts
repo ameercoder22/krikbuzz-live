@@ -63,6 +63,12 @@ export type ServerWsMessage =
       userName: string;
       text: string;
       createdAt: string;
+    }
+  | {
+      type: 'live';
+      matchId: string;
+      seq: number;
+      match: ReturnType<typeof serializeMatch>;
     };
 
 export function serializeMatch(m: IMatch) {
@@ -391,6 +397,7 @@ export class MatchHub {
       const deadline = Date.now() + this.replayTimeoutMs;
       let cursorSeq = since;
       let targetSeq = match.seq;
+      let latestMatchSnapshot: IMatch = match;
       let resyncRetries = 0;
 
       // History unavailable (too old) or client ahead of server
@@ -446,6 +453,7 @@ export class MatchHub {
           if (resyncRetries < this.maxResyncRetries) {
             resyncRetries += 1;
             if (freshMatch && ws.readyState === WebSocket.OPEN) {
+              latestMatchSnapshot = freshMatch;
               this.sendJson(ws, {
                 type: 'resync',
                 matchId,
@@ -465,6 +473,7 @@ export class MatchHub {
             // Resync retries exhausted while a gap persists: do not send the gapped batch.
             // Send one final resync snapshot, align lastSentSeq, then flush buffer and go LIVE.
             if (freshMatch && ws.readyState === WebSocket.OPEN) {
+              latestMatchSnapshot = freshMatch;
               this.sendJson(ws, {
                 type: 'resync',
                 matchId,
@@ -505,7 +514,7 @@ export class MatchHub {
         return;
       }
 
-      await this.flushBufferAndGoLive(client);
+      await this.flushBufferAndGoLive(client, latestMatchSnapshot);
     } catch (err) {
       console.error('WS replay error:', err);
       if (ws.readyState === WebSocket.OPEN) {
@@ -532,9 +541,12 @@ export class MatchHub {
   /**
    * Synchronously drains client.buffer with zero awaits so no broadcast can interleave.
    * When minScoreSeq is provided, discards stale buffered score messages with seq <= minScoreSeq.
-   * Returns true if at least one score update was flushed.
+   * Returns whether any score update was flushed and the newest authoritative match snapshot sent.
    */
-  private drainBufferSync(client: ClientState, minScoreSeq?: number): boolean {
+  private drainBufferSync(
+    client: ClientState,
+    minScoreSeq?: number
+  ): { hadScoreUpdate: boolean; latestScoreMatch: ReturnType<typeof serializeMatch> | null } {
     const { ws } = client;
     const buffer = client.buffer;
     client.buffer = [];
@@ -547,9 +559,12 @@ export class MatchHub {
     }
 
     let hadScoreUpdate = false;
+    let latestScoreMatch: ReturnType<typeof serializeMatch> | null = null;
 
     for (let i = 0; i < buffer.length; i++) {
-      if (ws.readyState !== WebSocket.OPEN) return hadScoreUpdate;
+      if (ws.readyState !== WebSocket.OPEN) {
+        return { hadScoreUpdate, latestScoreMatch };
+      }
       const msg = buffer[i];
 
       if (msg.type === 'ball') {
@@ -575,6 +590,13 @@ export class MatchHub {
         }
         this.sendJson(ws, msg);
         hadScoreUpdate = true;
+        if (
+          !latestScoreMatch ||
+          msg.match.cycle > latestScoreMatch.cycle ||
+          (msg.match.cycle === latestScoreMatch.cycle && msg.match.seq >= latestScoreMatch.seq)
+        ) {
+          latestScoreMatch = msg.match;
+        }
         continue;
       }
 
@@ -590,17 +612,94 @@ export class MatchHub {
       }
     }
 
-    return hadScoreUpdate;
+    return { hadScoreUpdate, latestScoreMatch };
   }
 
-  private async flushBufferAndGoLive(client: ClientState): Promise<void> {
+  private pickNewerMatch(
+    current: ReturnType<typeof serializeMatch>,
+    candidate: ReturnType<typeof serializeMatch> | null
+  ): ReturnType<typeof serializeMatch> {
+    if (!candidate) return current;
+    if (candidate.cycle > current.cycle) return candidate;
+    if (candidate.cycle === current.cycle && candidate.seq >= current.seq) return candidate;
+    return current;
+  }
+
+  /**
+   * Ensures the authoritative snapshot emitted in 'live' is at least as current as every
+   * ball already sent to the client (match.seq >= client.lastSentSeq), within a bounded
+   * retry budget so replay never loops unboundedly or emits a stale snapshot under a newer seq.
+   */
+  private async convergeFinalSnapshot(
+    client: ClientState,
+    initialMatch: ReturnType<typeof serializeMatch>
+  ): Promise<
+    | { status: 'ready'; finalMatch: ReturnType<typeof serializeMatch> }
+    | { status: 'overflow' }
+    | { status: 'lagged' }
+    | { status: 'closed' }
+  > {
     const { ws, matchId } = client;
+    let finalMatch = initialMatch;
+
+    for (
+      let retry = 0;
+      retry < this.maxHandoffOverflowRetries && finalMatch.seq < client.lastSentSeq;
+      retry++
+    ) {
+      if (ws.readyState !== WebSocket.OPEN) {
+        return { status: 'closed' };
+      }
+
+      if (this.beforeFinalSnapshotQuery) {
+        await this.beforeFinalSnapshotQuery();
+      }
+      const freshDoc = await Match.findById(matchId).lean<IMatch>();
+      if (ws.readyState !== WebSocket.OPEN) {
+        return { status: 'closed' };
+      }
+
+      if (client.bufferOverflowed) {
+        return { status: 'overflow' };
+      }
+
+      if (freshDoc) {
+        finalMatch = this.pickNewerMatch(finalMatch, serializeMatch(freshDoc));
+      }
+
+      const drain = this.drainBufferSync(client, finalMatch.seq);
+      finalMatch = this.pickNewerMatch(finalMatch, drain.latestScoreMatch);
+    }
+
+    if (finalMatch.seq >= client.lastSentSeq) {
+      return { status: 'ready', finalMatch };
+    }
+
+    return { status: 'lagged' };
+  }
+
+  private async flushBufferAndGoLive(
+    client: ClientState,
+    latestMatchSnapshot: IMatch
+  ): Promise<void> {
+    const { ws, matchId } = client;
+    const baseSnapshot = serializeMatch(latestMatchSnapshot);
 
     // Normal branch first if buffer did not overflow during DB replay
     if (!client.bufferOverflowed) {
-      const hadScoreUpdate = this.drainBufferSync(client);
+      const drain1 = this.drainBufferSync(client);
+      const needsFreshSnapshot =
+        drain1.hadScoreUpdate || client.lastSentSeq > latestMatchSnapshot.seq;
 
-      if (!hadScoreUpdate) {
+      if (!needsFreshSnapshot) {
+        const finalMatch = this.pickNewerMatch(baseSnapshot, drain1.latestScoreMatch);
+        if (ws.readyState !== WebSocket.OPEN) return;
+        this.sendJson(ws, {
+          type: 'live',
+          matchId,
+          seq: finalMatch.seq,
+          match: finalMatch,
+        });
         client.state = 'LIVE';
         this.onClientLive?.(matchId);
         return;
@@ -612,27 +711,54 @@ export class MatchHub {
         await this.beforeFinalSnapshotQuery();
       }
       const freshMatch = await Match.findById(matchId).lean<IMatch>();
+      if (ws.readyState !== WebSocket.OPEN) return;
 
       // If buffer overflowed during the final snapshot read, do NOT go LIVE with a silent gap;
       // fall through into the bounded resync-handoff loop below.
       if (!client.bufferOverflowed) {
-        if (freshMatch && ws.readyState === WebSocket.OPEN) {
+        const freshSerialized = freshMatch ? serializeMatch(freshMatch) : null;
+        if (drain1.hadScoreUpdate && freshSerialized && ws.readyState === WebSocket.OPEN) {
           this.sendJson(ws, {
             type: 'score',
             matchId,
-            seq: freshMatch.seq,
-            match: serializeMatch(freshMatch),
+            seq: freshSerialized.seq,
+            match: freshSerialized,
           });
         }
-        this.drainBufferSync(client, freshMatch?.seq);
-        client.state = 'LIVE';
-        this.onClientLive?.(matchId);
-        return;
+        const drain2 = this.drainBufferSync(client, freshSerialized?.seq);
+        const candidate = this.pickNewerMatch(
+          this.pickNewerMatch(baseSnapshot, freshSerialized),
+          drain2.latestScoreMatch
+        );
+
+        const converged = await this.convergeFinalSnapshot(client, candidate);
+        if (converged.status === 'closed') return;
+        if (converged.status === 'ready') {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          this.sendJson(ws, {
+            type: 'live',
+            matchId,
+            seq: converged.finalMatch.seq,
+            match: converged.finalMatch,
+          });
+          client.state = 'LIVE';
+          this.onClientLive?.(matchId);
+          return;
+        }
+        if (converged.status === 'lagged') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(1013, 'Replay snapshot lagged; reconnect with since');
+          }
+          this.rooms.get(matchId)?.delete(client);
+          return;
+        }
+        // converged.status === 'overflow': fall through into bounded overflow loop
       }
     }
 
     // Overflow handoff loop: retry resync snapshot up to maxHandoffOverflowRetries;
-    // if buffer still overflows during snapshot read, close socket so client reconnects with since=
+    // if buffer still overflows or snapshot lags behind sent balls, close with 1013.
+    let lagged = false;
     for (let attempt = 0; attempt <= this.maxHandoffOverflowRetries; attempt++) {
       if (ws.readyState !== WebSocket.OPEN) return;
 
@@ -649,25 +775,53 @@ export class MatchHub {
         continue;
       }
 
-      if (freshMatch) {
+      const freshSerialized = freshMatch ? serializeMatch(freshMatch) : null;
+      if (freshSerialized) {
         this.sendJson(ws, {
           type: 'resync',
           matchId,
-          seq: freshMatch.seq,
-          match: serializeMatch(freshMatch),
+          seq: freshSerialized.seq,
+          match: freshSerialized,
         });
-        client.lastSentSeq = freshMatch.seq;
+        client.lastSentSeq = freshSerialized.seq;
       }
 
-      this.drainBufferSync(client, freshMatch?.seq);
+      const drain = this.drainBufferSync(client, freshSerialized?.seq);
+      const candidate = this.pickNewerMatch(
+        freshSerialized ?? baseSnapshot,
+        drain.latestScoreMatch
+      );
+
+      const converged = await this.convergeFinalSnapshot(client, candidate);
+      if (converged.status === 'closed') return;
+      if (converged.status === 'overflow') {
+        continue;
+      }
+      if (converged.status === 'lagged') {
+        lagged = true;
+        break;
+      }
+
+      if (ws.readyState !== WebSocket.OPEN) return;
+      this.sendJson(ws, {
+        type: 'live',
+        matchId,
+        seq: converged.finalMatch.seq,
+        match: converged.finalMatch,
+      });
       client.state = 'LIVE';
       this.onClientLive?.(matchId);
       return;
     }
 
-    // Still overflowing after max retries: close cleanly so client reconnects with since=
+    // Still overflowing or snapshot lagged after max retries: close cleanly so client reconnects with since=
     if (ws.readyState === WebSocket.OPEN) {
-      ws.close(1013, 'Replay buffer overflow; reconnect with since');
+      ws.close(
+        1013,
+        lagged
+          ? 'Replay snapshot lagged; reconnect with since'
+          : 'Replay buffer overflow; reconnect with since'
+      );
     }
     this.rooms.get(matchId)?.delete(client);
   }

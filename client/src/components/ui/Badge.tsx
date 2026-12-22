@@ -103,10 +103,10 @@ export function BallChip({ label, variant, ariaLabel, size = 'md', muted = false
 
   return (
     <span
-      aria-label={ariaLabel}
       className={`inline-flex items-center justify-center rounded-sm font-mono tabular-nums shrink-0 ${sizeClass} ${variantClass}`}
     >
-      {label}
+      <span aria-hidden="true">{label}</span>
+      <span className="visually-hidden">{ariaLabel}</span>
     </span>
   );
 }
@@ -114,10 +114,10 @@ export function BallChip({ label, variant, ariaLabel, size = 'md', muted = false
 export function PendingBallSlot({ index }: { index: number }) {
   return (
     <span
-      aria-label={`Pending legal ball ${index}`}
       className="inline-flex items-center justify-center min-w-[32px] h-8 px-2 rounded-sm border border-dashed border-primary/60 text-primary font-mono text-mono-sm shrink-0"
     >
-      ·
+      <span aria-hidden="true">·</span>
+      <span className="visually-hidden">Pending legal ball {index}</span>
     </span>
   );
 }

@@ -351,10 +351,10 @@ describe('Milestone 2: Transactions, Reconcile, Retention, Balls/Simulate, WS Re
     const port = (server.address() as { port: number }).port;
 
     try {
-      // Connect with since=2 expecting balls 3, 4, 5 + live ball 6
+      // Connect with since=2 expecting balls 3, 4, 5 + live ball 6 + live boundary
       const collectPromise = connectWsAndCollect(
         `ws://127.0.0.1:${port}/ws?matchId=demo&since=2`,
-        4
+        5
       );
 
       // Wait briefly so socket registers in REPLAYING, then emit ball 6 while replay is paused
@@ -392,34 +392,36 @@ describe('Milestone 2: Transactions, Reconcile, Retention, Balls/Simulate, WS Re
     const port = (server.address() as { port: number }).port;
 
     try {
-      // since=0 after pruning -> resync + balls 13, 14
+      // since=0 after pruning -> resync + balls 13, 14 + live
       const prunedConn = await connectWsAndCollect(
         `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
-        3
+        4
       );
-      expect(prunedConn.messages.map((m) => m.type)).toEqual(['resync', 'ball', 'ball']);
+      expect(prunedConn.messages.map((m) => m.type)).toEqual(['resync', 'ball', 'ball', 'live']);
       expect(prunedConn.messages[0].seq).toBe(14);
-      expect(prunedConn.messages.slice(1).map((m) => m.seq)).toEqual([13, 14]);
+      expect(prunedConn.messages.slice(1, 3).map((m) => m.seq)).toEqual([13, 14]);
+      expect(prunedConn.messages[3].seq).toBe(14);
       prunedConn.ws.close();
 
-      // since > match.seq -> resync + retained balls 13, 14
+      // since > match.seq -> resync + retained balls 13, 14 + live
       const aheadConn = await connectWsAndCollect(
         `ws://127.0.0.1:${port}/ws?matchId=demo&since=999`,
-        3
+        4
       );
-      expect(aheadConn.messages[0].type).toBe('resync');
-      expect(aheadConn.messages.slice(1).map((m) => m.seq)).toEqual([13, 14]);
+      expect(aheadConn.messages.map((m) => m.type)).toEqual(['resync', 'ball', 'ball', 'live']);
+      expect(aheadConn.messages.slice(1, 3).map((m) => m.seq)).toEqual([13, 14]);
       aheadConn.ws.close();
 
-      // Empty retained history -> explicit resync
+      // Empty retained history -> explicit resync + live
       await Ball.deleteMany({ matchId: 'demo' });
       await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 15 } });
       const emptyConn = await connectWsAndCollect(
         `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
-        1
+        2
       );
-      expect(emptyConn.messages[0].type).toBe('resync');
+      expect(emptyConn.messages.map((m) => m.type)).toEqual(['resync', 'live']);
       expect(emptyConn.messages[0].seq).toBe(14);
+      expect(emptyConn.messages[1].seq).toBe(14);
       emptyConn.ws.close();
     } finally {
       hub.close();
@@ -445,10 +447,10 @@ describe('Milestone 2: Transactions, Reconcile, Retention, Balls/Simulate, WS Re
     const port = (server.address() as { port: number }).port;
 
     try {
-      // Expected: ball 1, ball 2, commentary(seq=2), score(buffered), leaderboard(coalesced), chat, score(fresh) = 7 messages
+      // Expected: ball 1, ball 2, commentary(seq=2), score(buffered), leaderboard(coalesced), chat, score(fresh), live = 8 messages
       const collectPromise = connectWsAndCollect(
         `ws://127.0.0.1:${port}/ws?matchId=demo&since=0`,
-        7
+        8
       );
 
       await new Promise((r) => setTimeout(r, 50));
@@ -502,6 +504,7 @@ describe('Milestone 2: Transactions, Reconcile, Retention, Balls/Simulate, WS Re
         'leaderboard',
         'chat',
         'score',
+        'live',
       ]);
       // Commentary for seq 1 suppressed; seq 2 delivered once
       expect(messages[2]).toMatchObject({ type: 'commentary', seq: 2 });

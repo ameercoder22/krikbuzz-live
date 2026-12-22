@@ -351,4 +351,102 @@ describe('LiveMatchCentrePage', () => {
     ).toBeInTheDocument();
     expect(completedScoreboard.queryByText('3.0')).not.toBeInTheDocument();
   });
+
+  it('ignores delayed simulate response after navigating to another match', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const matchA: SerializedMatch = { ...MATCH, id: 'match-a', title: 'Match Alpha' };
+    const matchB: SerializedMatch = { ...MATCH, id: 'match-b', title: 'Match Beta' };
+
+    let resolveSim!: (res: Response) => void;
+    globalThis.fetch = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSim = resolve;
+        })
+    );
+
+    const onMatchUpdated = vi.fn();
+    const { rerender } = render(
+      <LiveMatchCentrePage
+        matchId="match-a"
+        stream={createInitialMatchStreamState(matchA)}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+    // Navigate to match-b BEFORE match-a's simulate request resolves
+    rerender(
+      <LiveMatchCentrePage
+        matchId="match-b"
+        stream={createInitialMatchStreamState(matchB)}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    resolveSim(
+      new Response(
+        JSON.stringify({
+          ball: { ...buildPopulatedStream().balls[0], matchId: 'match-a', seq: 99, ballInOver: 1 },
+          match: { ...matchA, seq: 99 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Match Beta')).toBeInTheDocument();
+    });
+    expect(onMatchUpdated).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Delivered seq #99/i)).not.toBeInTheDocument();
+  });
+
+  it('gives ball chips and pending slots visually-hidden accessible text without aria-label on roleless spans', () => {
+    const stream = buildPopulatedStream();
+    const { container } = render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={null}
+        token={null}
+        onMatchUpdated={vi.fn()}
+      />
+    );
+
+    expect(screen.getAllByText('Over 1.1: Four').length).toBeGreaterThan(0);
+    expect(screen.getByText('Pending legal ball 4')).toBeInTheDocument();
+    expect(container.querySelectorAll('span[aria-label]:not([role])')).toHaveLength(0);
+  });
 });

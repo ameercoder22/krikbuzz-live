@@ -142,4 +142,10 @@ export type ServerWsMessage =
       userName: string;
       text: string;
       createdAt: string;
+    }
+  | {
+      type: 'live';
+      matchId: string;
+      seq: number;
+      match: SerializedMatch;
     };

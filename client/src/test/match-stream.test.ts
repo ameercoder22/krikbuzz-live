@@ -181,6 +181,54 @@ describe('matchStream reducer', () => {
     expect(state.balls.map((b) => b.seq)).toEqual([61]);
     expect(getReconnectSince(state)).toBe(61);
   });
+
+  it('keeps scoreSeq separate from lastBallSeq so replay catch-up updates the scoreboard', () => {
+    let state = createInitialMatchStreamState(
+      makeMatch({
+        seq: 10,
+        innings1: { runs: 10, wickets: 0, legalBalls: 10, oversDisplay: '1.4', runRate: 6 },
+      })
+    );
+    expect(state.scoreSeq).toBe(10);
+    expect(state.lastBallSeq).toBe(0);
+
+    // Replaying balls 11..15 advances lastBallSeq WITHOUT advancing match.seq/scoreSeq
+    for (let s = 11; s <= 15; s++) {
+      state = applyWsMessage(state, makeBall({ seq: s }));
+    }
+    expect(state.lastBallSeq).toBe(15);
+    expect(state.scoreSeq).toBe(10);
+    expect(state.match?.seq).toBe(10);
+    expect(state.match?.innings1.runs).toBe(10);
+
+    // Authoritative score snapshot at seq 14 (<= lastBallSeq=15) MUST still update the scoreboard
+    state = applyWsMessage(state, {
+      type: 'score',
+      matchId: 'demo',
+      seq: 14,
+      match: makeMatch({
+        seq: 14,
+        innings1: { runs: 21, wickets: 1, legalBalls: 14, oversDisplay: '2.2', runRate: 9 },
+      }),
+    });
+    expect(state.scoreSeq).toBe(14);
+    expect(state.match?.seq).toBe(14);
+    expect(state.match?.innings1.runs).toBe(21);
+
+    // Final 'live' boundary snapshot at seq 15 brings scoreboard fully current
+    state = applyWsMessage(state, {
+      type: 'live',
+      matchId: 'demo',
+      seq: 15,
+      match: makeMatch({
+        seq: 15,
+        innings1: { runs: 25, wickets: 1, legalBalls: 15, oversDisplay: '2.3', runRate: 10 },
+      }),
+    });
+    expect(state.scoreSeq).toBe(15);
+    expect(state.match?.seq).toBe(15);
+    expect(state.match?.innings1.runs).toBe(25);
+  });
 });
 
 describe('useMatchSocket reconnect & replay', () => {
@@ -192,7 +240,7 @@ describe('useMatchSocket reconnect & replay', () => {
     vi.useRealTimers();
   });
 
-  it('reconnects with since=<lastBallSeq> and replays missed balls without duplicates', () => {
+  it('stays replaying until server sends live boundary, then reconnects with since=<lastBallSeq>', () => {
     const sockets: FakeWebSocket[] = [];
     const factory = (url: string) => {
       const ws = new FakeWebSocket(url);
@@ -216,10 +264,23 @@ describe('useMatchSocket reconnect & replay', () => {
       sockets[0].emitOpen();
       sockets[0].emitMessage(makeBall({ seq: 1 }));
       sockets[0].emitMessage(makeBall({ seq: 2 }));
+      // Advance well past the old 150ms heuristic — must STILL be 'replaying'
+      vi.advanceTimersByTime(1000);
+    });
+
+    expect(result.current.connectionStatus).toBe('replaying');
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1, 2]);
+
+    act(() => {
+      sockets[0].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 2,
+        match: makeMatch({ seq: 2 }),
+      });
     });
 
     expect(result.current.connectionStatus).toBe('live');
-    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1, 2]);
 
     // Drop connection (simulating rolling deploy 1001 or network loss)
     act(() => {
@@ -235,16 +296,36 @@ describe('useMatchSocket reconnect & replay', () => {
     expect(sockets).toHaveLength(2);
     expect(sockets[1].url).toBe('ws://test/ws?matchId=demo&since=2');
 
-    // Server replays seq 2 (duplicate) and missed seq 3, 4
+    // Server replays seq 2 (duplicate) and missed seq 3, 4; still replaying until 'live'
     act(() => {
       sockets[1].emitOpen();
       sockets[1].emitMessage(makeBall({ seq: 2 }));
       sockets[1].emitMessage(makeBall({ seq: 3 }));
       sockets[1].emitMessage(makeBall({ seq: 4 }));
+      vi.advanceTimersByTime(1000);
+    });
+
+    expect(result.current.connectionStatus).toBe('replaying');
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1, 2, 3, 4]);
+    expect(result.current.stream.lastBallSeq).toBe(4);
+    // Scoreboard has NOT been prematurely mutated by ball deliveries
+    expect(result.current.stream.scoreSeq).toBe(2);
+
+    // Server sends explicit 'live' completion boundary with authoritative seq=4 snapshot
+    act(() => {
+      sockets[1].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 4,
+        match: makeMatch({
+          seq: 4,
+          innings1: { runs: 19, wickets: 0, legalBalls: 12, oversDisplay: '2.0', runRate: 9.5 },
+        }),
+      });
     });
 
     expect(result.current.connectionStatus).toBe('live');
-    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1, 2, 3, 4]);
-    expect(result.current.stream.lastBallSeq).toBe(4);
+    expect(result.current.stream.scoreSeq).toBe(4);
+    expect(result.current.stream.match?.innings1.runs).toBe(19);
   });
 });

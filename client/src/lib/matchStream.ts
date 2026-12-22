@@ -4,6 +4,8 @@ export const MAX_CLIENT_BALLS = 500;
 
 export interface MatchStreamState {
   match: SerializedMatch | null;
+  scoreSeq: number;
+  scoreCycle: number | null;
   balls: SerializedBall[];
   seenSeqs: Set<number>;
   lastBallSeq: number;
@@ -18,6 +20,9 @@ export function createInitialMatchStreamState(
 ): MatchStreamState {
   return {
     match: initialMatch,
+    // Track authoritative scoreboard snapshot version separately from delivery cursor.
+    scoreSeq: initialMatch?.seq ?? 0,
+    scoreCycle: initialMatch?.cycle ?? null,
     balls: [],
     seenSeqs: new Set<number>(),
     // Start at 0 so the first WS connect replays retained balls from the server.
@@ -31,6 +36,32 @@ export function createInitialMatchStreamState(
 
 export function getReconnectSince(state: MatchStreamState): number {
   return Math.max(0, state.lastBallSeq);
+}
+
+function isNewerAuthoritativeMatch(
+  state: MatchStreamState,
+  candidate: SerializedMatch,
+  allowSameSeq: boolean
+): boolean {
+  if (!state.match || state.scoreCycle === null) {
+    return true;
+  }
+  if (candidate.cycle > state.scoreCycle) {
+    return true;
+  }
+  if (candidate.cycle < state.scoreCycle) {
+    return false;
+  }
+  if (candidate.seq > state.scoreSeq) {
+    return true;
+  }
+  if (candidate.seq < state.scoreSeq) {
+    return false;
+  }
+  if (allowSameSeq) {
+    return true;
+  }
+  return candidate.updatedAt !== state.match.updatedAt;
 }
 
 function insertBallSorted(existing: SerializedBall[], next: SerializedBall): SerializedBall[] {
@@ -55,6 +86,8 @@ export function applyWsMessage(
       const nextSince = Math.max(0, msg.match.oldestRetainedSeq - 1);
       return {
         match: msg.match,
+        scoreSeq: msg.match.seq,
+        scoreCycle: msg.match.cycle,
         balls: [],
         seenSeqs: new Set<number>(),
         lastBallSeq: nextSince,
@@ -78,14 +111,10 @@ export function applyWsMessage(
       const nextCycle =
         state.activeCycle === null ? msg.cycle : Math.max(state.activeCycle, msg.cycle);
 
-      const nextMatch =
-        state.match && msg.seq > state.match.seq
-          ? { ...state.match, seq: msg.seq, cycle: Math.max(state.match.cycle, msg.cycle) }
-          : state.match;
-
+      // Do NOT advance match/scoreSeq from a ball delivery; only authoritative
+      // score/resync/live snapshots may update the scoreboard state.
       return {
         ...state,
-        match: nextMatch,
         balls: nextBalls,
         seenSeqs: nextSeen,
         lastBallSeq: msg.seq,
@@ -94,19 +123,17 @@ export function applyWsMessage(
       };
     }
 
-    case 'score': {
-      const shouldUpdate =
-        !state.match ||
-        msg.match.cycle > state.match.cycle ||
-        (msg.match.cycle === state.match.cycle && msg.seq >= state.match.seq);
-
-      if (!shouldUpdate) {
+    case 'score':
+    case 'live': {
+      if (!isNewerAuthoritativeMatch(state, msg.match, true)) {
         return state;
       }
 
       return {
         ...state,
         match: msg.match,
+        scoreSeq: msg.match.seq,
+        scoreCycle: msg.match.cycle,
         activeCycle:
           state.activeCycle === null
             ? msg.match.cycle
@@ -143,25 +170,14 @@ export function applyMatchSnapshot(
   state: MatchStreamState,
   match: SerializedMatch
 ): MatchStreamState {
-  if (!state.match) {
-    return {
-      ...state,
-      match,
-      activeCycle: match.cycle,
-    };
-  }
-  const isNewer =
-    match.cycle > state.match.cycle ||
-    (match.cycle === state.match.cycle && match.seq > state.match.seq) ||
-    (match.cycle === state.match.cycle &&
-      match.seq === state.match.seq &&
-      match.updatedAt !== state.match.updatedAt);
-  if (!isNewer) {
+  if (!isNewerAuthoritativeMatch(state, match, false)) {
     return state;
   }
   return {
     ...state,
     match,
+    scoreSeq: match.seq,
+    scoreCycle: match.cycle,
     activeCycle: Math.max(state.activeCycle ?? match.cycle, match.cycle),
   };
 }

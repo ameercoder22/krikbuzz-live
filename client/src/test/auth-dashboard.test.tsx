@@ -1,6 +1,6 @@
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import App from '../App';
+import App, { parseRoute } from '../App';
 import { DashboardPage } from '../pages/DashboardPage';
 import type { SerializedMatch } from '../types/api';
 
@@ -207,5 +207,82 @@ describe('Auth integration', () => {
       expect(screen.getByText('Riya Verma')).toBeInTheDocument();
     });
     expect(window.localStorage.getItem('krikbuzz_auth_token')).toBe('jwt-valid-token');
+  });
+
+  it('parseRoute guards decodeURIComponent and falls back safely on malformed URLs', () => {
+    expect(parseRoute('/matches/demo')).toEqual({ navId: 'match', matchId: 'demo' });
+    expect(parseRoute('/matches/%E0%A4%A')).toEqual({ navId: 'dashboard' });
+    expect(parseRoute('/matches/%ZZ')).toEqual({ navId: 'dashboard' });
+  });
+
+  it('AuthModal wires tabs to tabpanels and keeps focus on tab when switching modes', async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ matches: [REAL_DEMO_MATCH] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+
+    render(<App />);
+    fireEvent.click(screen.getAllByRole('button', { name: /^Sign In$/i })[0]);
+
+    const loginTab = screen.getByRole('tab', { name: 'Log In' });
+    const signupTab = screen.getByRole('tab', { name: 'Sign Up' });
+    const loginPanel = document.getElementById('auth-mode-panel-login');
+    const signupPanel = document.getElementById('auth-mode-panel-signup');
+
+    expect(loginTab).toHaveAttribute('aria-controls', 'auth-mode-panel-login');
+    expect(signupTab).toHaveAttribute('aria-controls', 'auth-mode-panel-signup');
+    expect(loginPanel).toHaveAttribute('role', 'tabpanel');
+    expect(loginPanel).toHaveAttribute('aria-labelledby', 'auth-mode-tab-login');
+    expect(signupPanel).toHaveAttribute('role', 'tabpanel');
+    expect(signupPanel).toHaveAttribute('aria-labelledby', 'auth-mode-tab-signup');
+    expect(loginPanel).not.toHaveAttribute('hidden');
+    expect(signupPanel).toHaveAttribute('hidden');
+
+    // Initial open focus moves to email input
+    expect(screen.getByLabelText(/Email address/i)).toHaveFocus();
+
+    // Switching tabs with keyboard keeps focus on the newly active tab
+    loginTab.focus();
+    fireEvent.keyDown(loginTab, { key: 'ArrowRight' });
+
+    expect(signupTab).toHaveAttribute('aria-selected', 'true');
+    expect(signupTab).toHaveFocus();
+    expect(document.getElementById('auth-mode-panel-signup')).not.toHaveAttribute('hidden');
+    expect(document.getElementById('auth-mode-panel-login')).toHaveAttribute('hidden');
+  });
+
+  it('DashboardPage preserves native modified and middle clicks on secondary match links', () => {
+    const secondMatch: SerializedMatch = {
+      ...REAL_DEMO_MATCH,
+      id: 'match-2',
+      title: 'Second Live Match',
+    };
+    const onOpenMatch = vi.fn();
+    render(
+      <DashboardPage
+        matches={[REAL_DEMO_MATCH, secondMatch]}
+        loading={false}
+        error={null}
+        onRetry={vi.fn()}
+        onOpenMatch={onOpenMatch}
+      />
+    );
+
+    const link = screen.getByRole('link', { name: /Second Live Match/i });
+
+    // Modified clicks & middle click should NOT trigger client navigation
+    fireEvent.click(link, { ctrlKey: true });
+    fireEvent.click(link, { metaKey: true });
+    fireEvent.click(link, { shiftKey: true });
+    fireEvent.click(link, { altKey: true });
+    fireEvent.click(link, { button: 1 });
+    expect(onOpenMatch).not.toHaveBeenCalled();
+
+    // Normal left click triggers client navigation
+    fireEvent.click(link, { button: 0 });
+    expect(onOpenMatch).toHaveBeenCalledTimes(1);
+    expect(onOpenMatch).toHaveBeenCalledWith('match-2');
   });
 });

@@ -15,13 +15,20 @@ interface ParsedRoute {
   matchId?: string;
 }
 
-function parseRoute(pathname: string): ParsedRoute {
+export function parseRoute(pathname: string): ParsedRoute {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/') return { navId: 'dashboard' };
   if (clean.startsWith('/matches/')) {
     const rawId = clean.slice('/matches/'.length).split('/')[0];
     if (rawId) {
-      return { navId: 'match', matchId: decodeURIComponent(rawId) };
+      try {
+        const decodedId = decodeURIComponent(rawId);
+        if (decodedId) {
+          return { navId: 'match', matchId: decodedId };
+        }
+      } catch {
+        return { navId: 'dashboard' };
+      }
     }
   }
   if (clean === '/predictions') return { navId: 'predictions' };
@@ -127,10 +134,12 @@ function AppContent() {
 
   const handleMatchUpdated = useCallback(
     (updated: SerializedMatch) => {
-      applyExternalSnapshot(updated);
+      if (updated.id === activeMatchId) {
+        applyExternalSnapshot(updated);
+      }
       setMatches((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
     },
-    [applyExternalSnapshot]
+    [activeMatchId, applyExternalSnapshot]
   );
 
   const liveCount =

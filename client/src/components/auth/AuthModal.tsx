@@ -33,6 +33,8 @@ export function AuthModal() {
         } else {
           dialog.setAttribute('open', '');
         }
+        const initialFieldId = modalMode === 'signup' ? 'auth-name' : 'auth-email';
+        dialog.querySelector<HTMLInputElement>(`#${initialFieldId}`)?.focus();
       }
     } else if (dialog.open) {
       if (typeof dialog.close === 'function') {
@@ -169,98 +171,111 @@ export function AuthModal() {
           onChange={handleModeChange}
         />
 
-        {errorMessage ? (
-          <div
-            role="alert"
-            className="rounded bg-error-container/30 border border-error/50 px-3.5 py-2.5 font-body text-body-md text-error"
-          >
-            {errorMessage}
-          </div>
-        ) : null}
-
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4" noValidate={false}>
-          {modalMode === 'signup' ? (
-            <InputField
-              id="auth-name"
-              name="name"
-              label="Full name"
-              type="text"
-              autoComplete="name"
-              enterKeyHint="next"
-              maxLength={80}
-              required
-              autoFocus={modalOpen && modalMode === 'signup'}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Your display name"
-            />
+        <div
+          role="tabpanel"
+          id={`auth-mode-panel-${modalMode}`}
+          aria-labelledby={`auth-mode-tab-${modalMode}`}
+          tabIndex={0}
+          className="flex flex-col gap-4 focus:outline-none"
+        >
+          {errorMessage ? (
+            <div
+              role="alert"
+              className="rounded bg-error-container/30 border border-error/50 px-3.5 py-2.5 font-body text-body-md text-error"
+            >
+              {errorMessage}
+            </div>
           ) : null}
 
-          <InputField
-            id="auth-email"
-            name="email"
-            label="Email address"
-            type="email"
-            autoComplete="username"
-            spellCheck={false}
-            enterKeyHint="next"
-            required
-            autoFocus={modalOpen && modalMode === 'login'}
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@example.com"
-          />
-
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="auth-password" className="font-label text-label-lg text-on-surface">
-                Password
-              </label>
-              <button
-                type="button"
-                aria-pressed={showPassword}
-                onClick={() => setShowPassword((prev) => !prev)}
-                className="font-label text-label-sm text-primary hover:underline rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-              >
-                {showPassword ? 'Hide password' : 'Show password'}
-              </button>
-            </div>
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4" noValidate={false}>
             {modalMode === 'signup' ? (
-              <span id="auth-password-hint" className="font-body text-label-sm text-on-surface-variant">
-                Must be at least 6 characters.
-              </span>
+              <InputField
+                id="auth-name"
+                name="name"
+                label="Full name"
+                type="text"
+                autoComplete="name"
+                enterKeyHint="next"
+                maxLength={80}
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Your display name"
+              />
             ) : null}
-            <input
-              id="auth-password"
-              name="password"
-              type={showPassword ? 'text' : 'password'}
-              autoComplete={modalMode === 'login' ? 'current-password' : 'new-password'}
-              enterKeyHint="done"
-              minLength={modalMode === 'signup' ? 6 : undefined}
-              required
-              aria-describedby={modalMode === 'signup' ? 'auth-password-hint' : undefined}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface placeholder:text-outline font-body text-body-md focus:border-primary focus:ring-1 focus:ring-primary focus:outline-none"
-              placeholder={modalMode === 'login' ? 'Enter your password' : 'Create a password'}
-            />
-          </div>
 
-          <Button
-            type="submit"
-            variant="primary"
-            disabled={submitting}
-            className="w-full mt-1"
-          >
-            {submitting
-              ? modalMode === 'login'
-                ? 'Signing in…'
-                : 'Creating account…'
-              : modalMode === 'login'
-                ? 'Sign In'
-                : 'Create Account'}
-          </Button>
-        </form>
+            <InputField
+              id="auth-email"
+              name="email"
+              label="Email address"
+              type="email"
+              autoComplete="username"
+              spellCheck={false}
+              enterKeyHint="next"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@example.com"
+            />
+
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="auth-password" className="font-label text-label-lg text-on-surface">
+                  Password
+                </label>
+                <button
+                  type="button"
+                  aria-pressed={showPassword}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="font-label text-label-sm text-primary hover:underline rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  {showPassword ? 'Hide password' : 'Show password'}
+                </button>
+              </div>
+              {modalMode === 'signup' ? (
+                <span id="auth-password-hint" className="font-body text-label-sm text-on-surface-variant">
+                  Must be at least 6 characters.
+                </span>
+              ) : null}
+              <input
+                id="auth-password"
+                name="password"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete={modalMode === 'login' ? 'current-password' : 'new-password'}
+                enterKeyHint="done"
+                minLength={modalMode === 'signup' ? 6 : undefined}
+                required
+                aria-describedby={modalMode === 'signup' ? 'auth-password-hint' : undefined}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface placeholder:text-outline font-body text-body-md focus:border-primary focus:ring-1 focus:ring-primary focus:outline-none"
+                placeholder={modalMode === 'login' ? 'Enter your password' : 'Create a password'}
+              />
+            </div>
+
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={submitting}
+              className="w-full mt-1"
+            >
+              {submitting
+                ? modalMode === 'login'
+                  ? 'Signing in…'
+                  : 'Creating account…'
+                : modalMode === 'login'
+                  ? 'Sign In'
+                  : 'Create Account'}
+            </Button>
+          </form>
+        </div>
+
+        <div
+          role="tabpanel"
+          id={`auth-mode-panel-${modalMode === 'login' ? 'signup' : 'login'}`}
+          aria-labelledby={`auth-mode-tab-${modalMode === 'login' ? 'signup' : 'login'}`}
+          hidden
+        />
       </div>
     </dialog>
   );
