@@ -677,6 +677,64 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual([3, 4]);
   });
 
+  it('G2: GET /api/matches/:id/balls detects internal gap [11, 12, 14, 15] with since=10, keeps oldestRetainedSeq=1, and reports recoveryFromSeq=14', async () => {
+    for (let i = 0; i < 15; i++) {
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+    }
+    await Ball.deleteOne({ matchId: 'demo', seq: 13 });
+    await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 1 } });
+
+    const res = await request(app).get('/api/matches/demo/balls?since=10');
+    expect(res.status).toBe(200);
+    expect(Object.keys(res.body)[0]).toBe('balls');
+    expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual([11, 12, 14, 15]);
+    expect(res.body.truncated).toBe(true);
+    expect(res.body.oldestRetainedSeq).toBe(1);
+    expect(res.body.recoveryFromSeq).toBe(14);
+  });
+
+  it('G3: GET /api/matches/:id/balls detects leading gap, trailing gap, continuous sequence without gap, and empty balls when match.seq > since', async () => {
+    for (let i = 0; i < 15; i++) {
+      await simulateNextBall('demo', { delivery: ONE_RUN });
+    }
+
+    // Continuous sequence [11..15] with since=10 -> no gap
+    const continuousRes = await request(app).get('/api/matches/demo/balls?since=10');
+    expect(continuousRes.status).toBe(200);
+    expect(continuousRes.body.balls.map((b: { seq: number }) => b.seq)).toEqual([11, 12, 13, 14, 15]);
+    expect(continuousRes.body.truncated).toBeUndefined();
+    expect(continuousRes.body.oldestRetainedSeq).toBeUndefined();
+    expect(continuousRes.body.recoveryFromSeq).toBeUndefined();
+
+    // Leading gap before first returned ball: delete seq 11 while match.oldestRetainedSeq stays 1
+    await Ball.deleteOne({ matchId: 'demo', seq: 11 });
+    await Match.updateOne({ _id: 'demo' }, { $set: { oldestRetainedSeq: 1 } });
+    const leadingGapRes = await request(app).get('/api/matches/demo/balls?since=10');
+    expect(leadingGapRes.status).toBe(200);
+    expect(leadingGapRes.body.balls.map((b: { seq: number }) => b.seq)).toEqual([12, 13, 14, 15]);
+    expect(leadingGapRes.body.truncated).toBe(true);
+    expect(leadingGapRes.body.oldestRetainedSeq).toBe(1);
+    expect(leadingGapRes.body.recoveryFromSeq).toBe(12);
+
+    // Trailing gap: delete seq > 13 while match.seq (15) and match.oldestRetainedSeq (1) stay
+    await Ball.deleteMany({ matchId: 'demo', seq: { $gt: 13 } });
+    const trailingGapRes = await request(app).get('/api/matches/demo/balls?since=10');
+    expect(trailingGapRes.status).toBe(200);
+    expect(trailingGapRes.body.balls.map((b: { seq: number }) => b.seq)).toEqual([12, 13]);
+    expect(trailingGapRes.body.truncated).toBe(true);
+    expect(trailingGapRes.body.oldestRetainedSeq).toBe(1);
+    expect(trailingGapRes.body.recoveryFromSeq).toBe(16);
+
+    // No returned balls while match.seq (15) > since (10)
+    await Ball.deleteMany({ matchId: 'demo', seq: { $gt: 10 } });
+    const emptyGapRes = await request(app).get('/api/matches/demo/balls?since=10');
+    expect(emptyGapRes.status).toBe(200);
+    expect(emptyGapRes.body.balls).toEqual([]);
+    expect(emptyGapRes.body.truncated).toBe(true);
+    expect(emptyGapRes.body.oldestRetainedSeq).toBe(1);
+    expect(emptyGapRes.body.recoveryFromSeq).toBe(16);
+  });
+
   // --- ROUND 1 CODERABBIT FIXES (A, B, C) ---
   it('R1-A1: reconcile racing with a serving simulator commit does not roll back score or lower seq', async () => {
     await simulateNextBall('demo', { delivery: ONE_RUN });
@@ -1674,6 +1732,348 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
     } finally {
       hub.close();
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('PR2-6: simulator continuation scheduled in the final-snapshot microtask does not strand messages in normal or overflow handoff', async () => {
+    const createDeferred = <T = void>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      const promise = new Promise<T>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const origFindById = Match.findById.bind(Match);
+    const makeBall = (seq: number) => ({
+      type: 'ball' as const,
+      matchId: 'demo',
+      seq,
+      cycle: 1,
+      innings: 1 as const,
+      over: 1,
+      ballInOver: seq,
+      batter: 'R. Sharma',
+      bowler: 'M. Starc',
+      batterRuns: 1,
+      extraRuns: 0,
+      extraType: 'none',
+      wicket: false,
+      wicketKind: null,
+      legal: true,
+      commentary: null,
+      timestamp: new Date().toISOString(),
+    });
+    const makeScore = (base: ReturnType<typeof serializeMatch>, seq: number) => ({
+      type: 'score' as const,
+      matchId: 'demo',
+      seq,
+      match: {
+        ...base,
+        seq,
+        legalBallsInOver: seq,
+        currentOverRuns: seq,
+        innings1: {
+          ...base.innings1,
+          runs: seq,
+          legalBalls: seq,
+          oversDisplay: `0.${seq}`,
+          runRate: 6,
+        },
+      },
+    });
+
+    await simulateNextBall('demo', { delivery: ONE_RUN });
+
+    // --- Normal handoff path ---
+    const normalReplayEntered = createDeferred();
+    const normalReplayGate = createDeferred();
+    const normalClientLive = createDeferred();
+    const normalQuery1Entered = createDeferred();
+    const normalQuery1Gate = createDeferred<unknown>();
+    const normalQuery2Entered = createDeferred();
+    const normalQuery2Gate = createDeferred<unknown>();
+
+    const normalHub = new MatchHub({
+      beforeReplayQuery: async () => {
+        normalReplayEntered.resolve();
+        await normalReplayGate.promise;
+      },
+      onClientLive: () => normalClientLive.resolve(),
+    });
+    const normalServer = http.createServer(app);
+    normalHub.attach(normalServer);
+    await new Promise<void>((r) => normalServer.listen(0, r));
+    const normalPort = (normalServer.address() as { port: number }).port;
+
+    let normalFindCalls = 0;
+    const normalSpy = vi.spyOn(Match, 'findById').mockImplementation(((id: unknown) => {
+      normalFindCalls += 1;
+      const query = origFindById(id as string);
+      if (normalFindCalls === 2) {
+        query.lean = (() => {
+          normalQuery1Entered.resolve();
+          return normalQuery1Gate.promise;
+        }) as unknown as typeof query.lean;
+      } else if (normalFindCalls === 3) {
+        query.lean = (() => {
+          normalQuery2Entered.resolve();
+          return normalQuery2Gate.promise;
+        }) as unknown as typeof query.lean;
+      }
+      return query;
+    }) as typeof Match.findById);
+
+    try {
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${normalPort}/ws?matchId=demo&since=0`,
+        10
+      );
+      await normalReplayEntered.promise;
+      const mDoc1 = await origFindById('demo').lean();
+      const mSnap1 = serializeMatch(mDoc1!);
+      normalHub.broadcast('demo', { type: 'score', matchId: 'demo', seq: 1, match: mSnap1 });
+      normalReplayGate.resolve();
+
+      // Call #2: final snapshot read in flushBufferAndGoLive
+      await normalQuery1Entered.promise;
+      expect(normalHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 0 },
+      ]);
+      normalHub.broadcast('demo', makeBall(2));
+      expect(normalHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 1 },
+      ]);
+      normalQuery1Gate.resolve(mDoc1);
+
+      // Call #3: convergence snapshot read inside convergeAndGoLive
+      await normalQuery2Entered.promise;
+      expect(normalHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 0 },
+      ]);
+      await Match.updateOne(
+        { _id: 'demo' },
+        {
+          $set: {
+            seq: 2,
+            legalBallsInOver: 2,
+            currentOverRuns: 2,
+            'innings1.runs': 2,
+            'innings1.legalBalls': 2,
+            'innings1.oversDisplay': '0.2',
+            'innings1.runRate': 6,
+          },
+        }
+      );
+      const mDoc2 = await origFindById('demo').lean();
+      normalHub.broadcast('demo', {
+        type: 'commentary',
+        matchId: 'demo',
+        seq: 2,
+        commentary: 'Buffered during convergence snapshot read',
+      });
+      expect(normalHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 1 },
+      ]);
+
+      // Resolve query #2 and enqueue a sibling microtask right behind it.
+      // With the old async convergeFinalSnapshot, Job 2 ran between drainBufferSync and
+      // client.state = 'LIVE', stranding ball:3 and score:3 in client.buffer.
+      normalQuery2Gate.resolve(mDoc2);
+      queueMicrotask(() => {
+        normalHub.broadcast('demo', makeBall(3));
+        normalHub.broadcast('demo', makeScore(mSnap1, 3));
+      });
+
+      await normalClientLive.promise;
+      expect(normalHub.getMatchClientStates('demo')).toEqual([{ state: 'LIVE', buffered: 0 }]);
+
+      // Post-handoff live traffic must continue streaming immediately
+      normalHub.broadcast('demo', makeBall(4));
+      normalHub.broadcast('demo', makeScore(mSnap1, 4));
+
+      const { ws, messages } = await collect;
+      expect(normalFindCalls).toBe(3);
+      expect(messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:1',
+        'score:1',
+        'score:1',
+        'ball:2',
+        'commentary:2',
+        'live:2',
+        'ball:3',
+        'score:3',
+        'ball:4',
+        'score:4',
+      ]);
+      expect(messages.filter((m) => m.type === 'ball').map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+      expect(messages[5].match).toMatchObject({ id: 'demo', seq: 2 });
+      expect(normalHub.getMatchClientStates('demo')).toEqual([{ state: 'LIVE', buffered: 0 }]);
+      ws.close();
+    } finally {
+      normalSpy.mockRestore();
+      normalHub.close();
+      await new Promise<void>((r) => normalServer.close(() => r()));
+    }
+
+    // --- Overflow handoff path ---
+    // Normal path bumped Match.seq to 2 without inserting Ball seq=2; persist Ball seq=2 so
+    // overflow replay sees contiguous retained balls [1, 2] before hitting the overflow loop.
+    await Ball.create({
+      matchId: 'demo',
+      seq: 2,
+      cycle: 1,
+      innings: 1,
+      over: 1,
+      ballInOver: 2,
+      batter: 'R. Sharma',
+      bowler: 'M. Starc',
+      batterRuns: 1,
+      extraRuns: 0,
+      extraType: 'none',
+      wicket: false,
+      wicketKind: null,
+      legal: true,
+      commentary: null,
+      timestamp: new Date(),
+    });
+
+    const overflowReplayEntered = createDeferred();
+    const overflowReplayGate = createDeferred();
+    const overflowClientLive = createDeferred();
+    const ovQuery1Entered = createDeferred();
+    const ovQuery1Gate = createDeferred<unknown>();
+    const ovQuery2Entered = createDeferred();
+    const ovQuery2Gate = createDeferred<unknown>();
+
+    const overflowHub = new MatchHub({
+      maxReplayBuffer: 2,
+      beforeReplayQuery: async () => {
+        overflowReplayEntered.resolve();
+        await overflowReplayGate.promise;
+      },
+      onClientLive: () => overflowClientLive.resolve(),
+    });
+    const overflowServer = http.createServer(app);
+    overflowHub.attach(overflowServer);
+    await new Promise<void>((r) => overflowServer.listen(0, r));
+    const overflowPort = (overflowServer.address() as { port: number }).port;
+
+    let overflowFindCalls = 0;
+    const overflowSpy = vi.spyOn(Match, 'findById').mockImplementation(((id: unknown) => {
+      overflowFindCalls += 1;
+      const query = origFindById(id as string);
+      if (overflowFindCalls === 2) {
+        query.lean = (() => {
+          ovQuery1Entered.resolve();
+          return ovQuery1Gate.promise;
+        }) as unknown as typeof query.lean;
+      } else if (overflowFindCalls === 3) {
+        query.lean = (() => {
+          ovQuery2Entered.resolve();
+          return ovQuery2Gate.promise;
+        }) as unknown as typeof query.lean;
+      }
+      return query;
+    }) as typeof Match.findById);
+
+    try {
+      const collect = connectWsAndCollect(
+        `ws://127.0.0.1:${overflowPort}/ws?matchId=demo&since=0`,
+        10
+      );
+      await overflowReplayEntered.promise;
+      for (let i = 1; i <= 3; i++) {
+        overflowHub.broadcast('demo', {
+          type: 'chat',
+          matchId: 'demo',
+          id: `mt-${i}`,
+          userId: 'u1',
+          userName: 'Fan',
+          text: `msg-${i}`,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      overflowReplayGate.resolve();
+
+      // Call #2: overflow resync snapshot read
+      await ovQuery1Entered.promise;
+      expect(overflowHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 0 },
+      ]);
+      const ovDoc2 = await origFindById('demo').lean();
+      const ovSnap2 = serializeMatch(ovDoc2!);
+      overflowHub.broadcast('demo', makeBall(3));
+      expect(overflowHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 1 },
+      ]);
+      ovQuery1Gate.resolve(ovDoc2);
+
+      // Call #3: convergence snapshot read inside convergeAndGoLive
+      await ovQuery2Entered.promise;
+      expect(overflowHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 0 },
+      ]);
+      await Match.updateOne(
+        { _id: 'demo' },
+        {
+          $set: {
+            seq: 3,
+            legalBallsInOver: 3,
+            currentOverRuns: 3,
+            'innings1.runs': 3,
+            'innings1.legalBalls': 3,
+            'innings1.oversDisplay': '0.3',
+            'innings1.runRate': 6,
+          },
+        }
+      );
+      const ovDoc3 = await origFindById('demo').lean();
+      overflowHub.broadcast('demo', {
+        type: 'commentary',
+        matchId: 'demo',
+        seq: 3,
+        commentary: 'Buffered during overflow convergence read',
+      });
+      expect(overflowHub.getMatchClientStates('demo')).toEqual([
+        { state: 'REPLAYING', buffered: 1 },
+      ]);
+
+      ovQuery2Gate.resolve(ovDoc3);
+      queueMicrotask(() => {
+        overflowHub.broadcast('demo', makeBall(4));
+        overflowHub.broadcast('demo', makeScore(ovSnap2, 4));
+      });
+
+      await overflowClientLive.promise;
+      expect(overflowHub.getMatchClientStates('demo')).toEqual([{ state: 'LIVE', buffered: 0 }]);
+
+      // Post-handoff live traffic must continue streaming immediately
+      overflowHub.broadcast('demo', makeBall(5));
+      overflowHub.broadcast('demo', makeScore(ovSnap2, 5));
+
+      const { ws, messages } = await collect;
+      expect(overflowFindCalls).toBe(3);
+      expect(messages.map((m) => `${m.type}:${m.seq}`)).toEqual([
+        'ball:1',
+        'ball:2',
+        'resync:2',
+        'ball:3',
+        'commentary:3',
+        'live:3',
+        'ball:4',
+        'score:4',
+        'ball:5',
+        'score:5',
+      ]);
+      expect(messages.filter((m) => m.type === 'ball').map((m) => m.seq)).toEqual([1, 2, 3, 4, 5]);
+      expect(messages[5].match).toMatchObject({ id: 'demo', seq: 3 });
+      expect(overflowHub.getMatchClientStates('demo')).toEqual([{ state: 'LIVE', buffered: 0 }]);
+      ws.close();
+    } finally {
+      overflowSpy.mockRestore();
+      overflowHub.close();
+      await new Promise<void>((r) => overflowServer.close(() => r()));
     }
   });
 });

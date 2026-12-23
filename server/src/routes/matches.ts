@@ -38,21 +38,48 @@ matchesRouter.get('/:id/balls', async (req, res, next) => {
 
     const serializedBalls = balls.map(serializeBall);
 
-    const hasGapAfterSince =
-      (balls.length > 0 && balls[0].seq > since + 1) ||
-      (balls.length === 0 && match.seq > since);
-    const truncated = since < match.oldestRetainedSeq - 1 || hasGapAfterSince;
+    const hasLeadingGap = balls.length > 0 && balls[0].seq > since + 1;
+    const hasEmptyGap = balls.length === 0 && match.seq > since;
+    const hasTrailingGap = balls.length > 0 && balls[balls.length - 1].seq < match.seq;
+
+    let hasInternalGap = false;
+    let lastInternalGapNextSeq: number | null = null;
+    for (let i = 1; i < balls.length; i++) {
+      if (balls[i].seq !== balls[i - 1].seq + 1) {
+        hasInternalGap = true;
+        lastInternalGapNextSeq = balls[i].seq;
+      }
+    }
+
+    const truncated =
+      since < match.oldestRetainedSeq - 1 ||
+      hasLeadingGap ||
+      hasEmptyGap ||
+      hasInternalGap ||
+      hasTrailingGap;
 
     if (truncated) {
       const effectiveOldestRetainedSeq =
-        balls.length > 0
-          ? Math.max(match.oldestRetainedSeq, balls[0].seq)
-          : Math.max(match.oldestRetainedSeq, match.seq + 1);
+        since === 0
+          ? balls.length > 0
+            ? Math.max(match.oldestRetainedSeq, balls[0].seq)
+            : Math.max(match.oldestRetainedSeq, match.seq + 1)
+          : match.oldestRetainedSeq;
+
+      let recoveryFromSeq: number;
+      if (balls.length === 0 || hasTrailingGap) {
+        recoveryFromSeq = Math.max(effectiveOldestRetainedSeq, match.seq + 1);
+      } else if (lastInternalGapNextSeq !== null) {
+        recoveryFromSeq = Math.max(effectiveOldestRetainedSeq, lastInternalGapNextSeq);
+      } else {
+        recoveryFromSeq = Math.max(effectiveOldestRetainedSeq, balls[0].seq);
+      }
 
       res.json({
         balls: serializedBalls,
         truncated: true,
         oldestRetainedSeq: effectiveOldestRetainedSeq,
+        recoveryFromSeq,
       });
       return;
     }

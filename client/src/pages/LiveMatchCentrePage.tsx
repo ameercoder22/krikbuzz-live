@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, triggerSimulateBall } from '../lib/api';
+import { ApiError, fetchMatches, triggerSimulateBall } from '../lib/api';
 import {
   formatEconomy,
   formatFactualDelivery,
@@ -27,6 +27,7 @@ interface LiveMatchCentrePageProps {
   reconnectAttempt: number;
   connectionError: string | null;
   onRetryConnection: () => void;
+  onRetryHistory?: () => void;
   matchesLoading: boolean;
   matchesError: string | null;
   onRetryMatches: () => void;
@@ -72,6 +73,10 @@ function getDeliveryRuns(ball: SerializedBall): number {
   return ball.batterRuns + ball.extraRuns;
 }
 
+function isDefiniteRejection(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408;
+}
+
 export function LiveMatchCentrePage({
   matchId,
   stream,
@@ -79,6 +84,7 @@ export function LiveMatchCentrePage({
   reconnectAttempt,
   connectionError,
   onRetryConnection,
+  onRetryHistory,
   matchesLoading,
   matchesError,
   onRetryMatches,
@@ -88,25 +94,37 @@ export function LiveMatchCentrePage({
 }: LiveMatchCentrePageProps) {
   const [activeTab, setActiveTab] = useState<'overview' | 'scorecard'>('overview');
   const [simulating, setSimulating] = useState(false);
-  const [simFeedback, setSimFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(
-    null
-  );
+  const [simReconciling, setSimReconciling] = useState(false);
+  const [simAmbiguous, setSimAmbiguous] = useState<{
+    preSubmitSeq: number;
+    preSubmitCycle: number;
+  } | null>(null);
+  const [simFeedback, setSimFeedback] = useState<{
+    kind: 'ok' | 'error' | 'warning';
+    message: string;
+  } | null>(null);
 
   const isMountedRef = useRef(true);
   const activeMatchIdRef = useRef(matchId);
   const simRequestIdRef = useRef(0);
+  const reconcileControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      reconcileControllerRef.current?.abort();
     };
   }, []);
 
   useEffect(() => {
     activeMatchIdRef.current = matchId;
     simRequestIdRef.current += 1;
+    reconcileControllerRef.current?.abort();
+    reconcileControllerRef.current = null;
     setSimulating(false);
+    setSimReconciling(false);
+    setSimAmbiguous(null);
     setSimFeedback(null);
   }, [matchId]);
 
@@ -145,9 +163,75 @@ export function LiveMatchCentrePage({
     [currentCycleBalls]
   );
 
+  async function reconcileAuthoritativeMatch(
+    targetMatchId: string,
+    preSubmitCycle: number,
+    preSubmitSeq: number,
+    reqId: number
+  ) {
+    reconcileControllerRef.current?.abort();
+    const controller = new AbortController();
+    reconcileControllerRef.current = controller;
+    setSimReconciling(true);
+    try {
+      const data = await fetchMatches(controller.signal);
+      if (
+        !isMountedRef.current ||
+        activeMatchIdRef.current !== targetMatchId ||
+        simRequestIdRef.current !== reqId ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      const latest = data.matches.find((m) => m.id === targetMatchId);
+      if (latest) {
+        onMatchUpdated(latest);
+        const advanced = latest.cycle > preSubmitCycle || latest.seq > preSubmitSeq;
+        setSimFeedback({
+          kind: 'warning',
+          message: advanced
+            ? `Simulation response was lost; this request's outcome could not be confirmed directly. Authoritative match state has advanced from seq #${preSubmitSeq} to seq #${latest.seq}. Simulation stays disabled to prevent a duplicate delivery.`
+            : `Simulation response was lost; the original request may still commit on the server. Authoritative match state is currently seq #${latest.seq}, which does not prove the request failed. Simulation stays disabled to prevent a duplicate delivery.`,
+        });
+      } else {
+        setSimFeedback({
+          kind: 'warning',
+          message:
+            'Simulation response was lost and authoritative match state could not be verified. The original request may still have been committed on the server. Simulation stays disabled to prevent a duplicate delivery.',
+        });
+      }
+    } catch {
+      if (
+        !isMountedRef.current ||
+        activeMatchIdRef.current !== targetMatchId ||
+        simRequestIdRef.current !== reqId ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      setSimFeedback({
+        kind: 'warning',
+        message:
+          'Simulation response was lost and authoritative match state could not be verified. The original request may still have been committed on the server. Simulation stays disabled to prevent a duplicate delivery.',
+      });
+    } finally {
+      if (
+        isMountedRef.current &&
+        activeMatchIdRef.current === targetMatchId &&
+        simRequestIdRef.current === reqId &&
+        reconcileControllerRef.current === controller
+      ) {
+        setSimReconciling(false);
+        reconcileControllerRef.current = null;
+      }
+    }
+  }
+
   async function handleSimulate() {
-    if (!token || !match) return;
+    if (!token || !match || match.id !== matchId || simAmbiguous) return;
     const targetMatchId = match.id;
+    const preSubmitSeq = match.seq;
+    const preSubmitCycle = match.cycle;
     const reqId = ++simRequestIdRef.current;
     setSimulating(true);
     setSimFeedback(null);
@@ -173,10 +257,16 @@ export function LiveMatchCentrePage({
       ) {
         return;
       }
-      if (err instanceof ApiError) {
+      if (isDefiniteRejection(err)) {
         setSimFeedback({ kind: 'error', message: err.message });
       } else {
-        setSimFeedback({ kind: 'error', message: 'Failed to trigger delivery.' });
+        setSimAmbiguous({ preSubmitSeq, preSubmitCycle });
+        setSimFeedback({
+          kind: 'warning',
+          message:
+            'Simulation response was lost; the server may have committed the delivery. Checking authoritative match state…',
+        });
+        await reconcileAuthoritativeMatch(targetMatchId, preSubmitCycle, preSubmitSeq, reqId);
       }
     } finally {
       if (isMountedRef.current && simRequestIdRef.current === reqId) {
@@ -246,11 +336,15 @@ export function LiveMatchCentrePage({
             <Button
               variant="with-icon"
               icon="play_arrow"
-              disabled={simulating}
+              disabled={simulating || simReconciling || simAmbiguous !== null}
               onClick={() => void handleSimulate()}
               className="py-2 px-4"
             >
-              {simulating ? 'Delivering…' : 'Simulate Next Ball'}
+              {simulating
+                ? 'Delivering…'
+                : simReconciling
+                  ? 'Checking Status…'
+                  : 'Simulate Next Ball'}
             </Button>
           ) : null}
         </div>
@@ -271,14 +365,35 @@ export function LiveMatchCentrePage({
 
       {simFeedback ? (
         <div
-          role={simFeedback.kind === 'error' ? 'alert' : 'status'}
-          className={`rounded-md px-4 py-2.5 font-body text-body-md border ${
+          role={simFeedback.kind === 'error' || simFeedback.kind === 'warning' ? 'alert' : 'status'}
+          className={`rounded-md px-4 py-2.5 font-body text-body-md border flex flex-wrap items-center justify-between gap-3 ${
             simFeedback.kind === 'error'
               ? 'bg-error-container/30 border-error/50 text-error'
-              : 'bg-primary/10 border-primary/40 text-primary'
+              : simFeedback.kind === 'warning'
+                ? 'bg-tertiary-container/20 border-tertiary/50 text-tertiary'
+                : 'bg-primary/10 border-primary/40 text-primary'
           }`}
         >
-          {simFeedback.message}
+          <span>{simFeedback.message}</span>
+          {simFeedback.kind === 'warning' && simAmbiguous ? (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                variant="secondary"
+                disabled={simReconciling}
+                onClick={() =>
+                  void reconcileAuthoritativeMatch(
+                    match.id,
+                    simAmbiguous.preSubmitCycle,
+                    simAmbiguous.preSubmitSeq,
+                    simRequestIdRef.current
+                  )
+                }
+                className="py-1 px-3 text-label-sm"
+              >
+                Refresh Match State
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -490,11 +605,58 @@ export function LiveMatchCentrePage({
                 </span>
               </div>
 
+              {stream.historyStatus === 'recovering' ? (
+                <div
+                  role="status"
+                  className="rounded-md bg-tertiary-container/20 border border-tertiary/50 px-3.5 py-2 font-body text-label-sm text-tertiary"
+                >
+                  Recovering retained ball history from the server…
+                </div>
+              ) : null}
+
+              {stream.historyStatus === 'incomplete' ? (
+                <div
+                  role="alert"
+                  className="rounded-md bg-tertiary-container/20 border border-tertiary/50 px-3.5 py-2 font-body text-label-sm text-tertiary flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>
+                    Ball history after seq #{stream.lastBallSeq} is incomplete.
+                    {stream.historyError ? ` ${stream.historyError}` : ''}
+                  </span>
+                  {onRetryHistory ? (
+                    <Button
+                      variant="secondary"
+                      onClick={onRetryHistory}
+                      className="py-1 px-2.5 text-label-sm"
+                    >
+                      Retry History
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {stream.historyStatus === 'truncated' && newestFirstBalls.length > 0 ? (
+                <p className="font-body text-label-sm text-on-surface-variant">
+                  {currentCycleBalls.some(
+                    (b) => b.seq < (stream.historyTruncatedBeforeSeq ?? match.oldestRetainedSeq)
+                  )
+                    ? `Delivery history contains gaps. The latest continuous section resumes at seq #${stream.historyTruncatedBeforeSeq ?? match.oldestRetainedSeq}.`
+                    : `Earlier deliveries before seq #${stream.historyTruncatedBeforeSeq ?? match.oldestRetainedSeq} are no longer retained on the server.`}
+                </p>
+              ) : null}
+
               {newestFirstBalls.length === 0 ? (
                 <p className="font-body text-body-md text-on-surface-variant py-4">
-                  {connectionStatus === 'connecting' || connectionStatus === 'replaying'
+                  {connectionStatus === 'connecting' ||
+                  connectionStatus === 'replaying' ||
+                  stream.historyStatus === 'recovering'
                     ? 'Syncing retained ball history from the server…'
-                    : 'No retained deliveries in the current cycle yet. New balls will stream here automatically.'}
+                    : stream.historyStatus === 'incomplete'
+                      ? `Retained ball history after seq #${stream.lastBallSeq} could not be recovered yet. Retry history recovery or wait for new deliveries.`
+                      : stream.historyStatus === 'truncated' ||
+                          (match.seq > 0 && match.oldestRetainedSeq > match.seq)
+                        ? 'Earlier ball history is no longer retained on the server. New balls will stream here automatically.'
+                        : 'No retained deliveries in the current cycle yet. New balls will stream here automatically.'}
                 </p>
               ) : (
                 <ol className="flex flex-col divide-y divide-outline-variant/30">
@@ -565,8 +727,9 @@ export function LiveMatchCentrePage({
                 </div>
               </div>
               <p className="font-body text-label-sm text-on-surface-variant">
-                Computed strictly from retained deliveries in the current cycle ({cycleSummary.count}{' '}
-                received).
+                {stream.historyStatus === 'incomplete' || stream.historyStatus === 'recovering'
+                  ? `Computed from currently loaded deliveries only (${cycleSummary.count} received; history incomplete).`
+                  : `Computed strictly from retained deliveries in the current cycle (${cycleSummary.count} received).`}
               </p>
             </Card>
 

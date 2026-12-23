@@ -106,6 +106,7 @@ function AppContent() {
     reconnectAttempt,
     lastError: connectionError,
     retryNow,
+    retryHistoryRecovery,
     applyExternalSnapshot,
   } = useMatchSocket({
     matchId: activeMatchId,
@@ -188,6 +189,7 @@ function AppContent() {
           reconnectAttempt={reconnectAttempt}
           connectionError={connectionError}
           onRetryConnection={retryNow}
+          onRetryHistory={retryHistoryRecovery}
           matchesLoading={matchesLoading}
           matchesError={matchesError}
           onRetryMatches={() => void loadMatches()}

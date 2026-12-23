@@ -91,6 +91,7 @@ export interface BallsResponse {
   balls: SerializedBall[];
   truncated?: boolean;
   oldestRetainedSeq?: number;
+  recoveryFromSeq?: number;
 }
 
 export interface MatchesResponse {

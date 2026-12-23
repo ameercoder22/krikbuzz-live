@@ -239,9 +239,15 @@ describe('Auth integration', () => {
     expect(signupPanel).toHaveAttribute('aria-labelledby', 'auth-mode-tab-signup');
     expect(loginPanel).not.toHaveAttribute('hidden');
     expect(signupPanel).toHaveAttribute('hidden');
+    expect(loginPanel).not.toHaveAttribute('tabindex');
+    expect(loginPanel?.className).not.toContain('focus:outline-none');
 
-    // Initial open focus moves to email input
+    // Initial open focus moves to email input (first focusable field in login panel)
     expect(screen.getByLabelText(/Email address/i)).toHaveFocus();
+    const firstLoginFocusable = loginPanel?.querySelector<HTMLElement>(
+      'input, button, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'
+    );
+    expect(firstLoginFocusable?.id).toBe('auth-email');
 
     // Switching tabs with keyboard keeps focus on the newly active tab
     loginTab.focus();
@@ -249,8 +255,28 @@ describe('Auth integration', () => {
 
     expect(signupTab).toHaveAttribute('aria-selected', 'true');
     expect(signupTab).toHaveFocus();
-    expect(document.getElementById('auth-mode-panel-signup')).not.toHaveAttribute('hidden');
+    const activeSignupPanel = document.getElementById('auth-mode-panel-signup');
+    expect(activeSignupPanel).not.toHaveAttribute('hidden');
+    expect(activeSignupPanel).not.toHaveAttribute('tabindex');
+    expect(activeSignupPanel?.className).not.toContain('focus:outline-none');
     expect(document.getElementById('auth-mode-panel-login')).toHaveAttribute('hidden');
+    const firstSignupFocusable = activeSignupPanel?.querySelector<HTMLElement>(
+      'input, button, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'
+    );
+    expect(firstSignupFocusable?.id).toBe('auth-name');
+
+    // Verify ArrowLeft, End, Home keyboard navigation
+    fireEvent.keyDown(signupTab, { key: 'ArrowLeft' });
+    expect(loginTab).toHaveAttribute('aria-selected', 'true');
+    expect(loginTab).toHaveFocus();
+
+    fireEvent.keyDown(loginTab, { key: 'End' });
+    expect(signupTab).toHaveAttribute('aria-selected', 'true');
+    expect(signupTab).toHaveFocus();
+
+    fireEvent.keyDown(signupTab, { key: 'Home' });
+    expect(loginTab).toHaveAttribute('aria-selected', 'true');
+    expect(loginTab).toHaveFocus();
   });
 
   it('DashboardPage preserves native modified and middle clicks on secondary match links', () => {

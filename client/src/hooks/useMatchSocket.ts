@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ApiError, fetchMatchBalls } from '../lib/api';
 import {
+  applyHistoryRecoveryError,
   applyMatchSnapshot,
+  applyRecoveredBalls,
   applyWsMessage,
   createInitialMatchStreamState,
   getReconnectSince,
+  markHistoryRecovering,
+  needsHistoryRecovery,
   type MatchStreamState,
 } from '../lib/matchStream';
-import type { SerializedMatch, ServerWsMessage } from '../types/api';
+import type { BallsResponse, SerializedMatch, ServerWsMessage } from '../types/api';
 
 export type ConnectionStatus = 'connecting' | 'replaying' | 'live' | 'reconnecting' | 'offline';
 
@@ -39,6 +44,7 @@ export interface UseMatchSocketOptions {
   initialMatch?: SerializedMatch | null;
   wsFactory?: WebSocketFactory;
   buildUrl?: (matchId: string, since: number) => string;
+  fetchBalls?: (matchId: string, since: number, signal?: AbortSignal) => Promise<BallsResponse>;
 }
 
 export interface UseMatchSocketResult {
@@ -47,6 +53,7 @@ export interface UseMatchSocketResult {
   reconnectAttempt: number;
   lastError: string | null;
   retryNow: () => void;
+  retryHistoryRecovery: () => void;
   applyExternalSnapshot: (match: SerializedMatch) => void;
 }
 
@@ -55,6 +62,7 @@ export function useMatchSocket({
   initialMatch = null,
   wsFactory = defaultWsFactory,
   buildUrl = defaultBuildWsUrl,
+  fetchBalls = fetchMatchBalls,
 }: UseMatchSocketOptions): UseMatchSocketResult {
   const [stream, setStream] = useState<MatchStreamState>(() =>
     createInitialMatchStreamState(initialMatch)
@@ -65,6 +73,7 @@ export function useMatchSocket({
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [lastError, setLastError] = useState<string | null>(null);
   const [connectNonce, setConnectNonce] = useState(0);
+  const [recoveryNonce, setRecoveryNonce] = useState(0);
 
   const streamRef = useRef<MatchStreamState>(stream);
   streamRef.current = stream;
@@ -73,6 +82,8 @@ export function useMatchSocket({
   wsFactoryRef.current = wsFactory;
   const buildUrlRef = useRef(buildUrl);
   buildUrlRef.current = buildUrl;
+  const fetchBallsRef = useRef(fetchBalls);
+  fetchBallsRef.current = fetchBalls;
 
   const currentMatchIdRef = useRef<string | null>(matchId);
 
@@ -109,6 +120,64 @@ export function useMatchSocket({
     setLastError(null);
     setConnectNonce((n) => n + 1);
   }, []);
+
+  const retryHistoryRecovery = useCallback(() => {
+    setRecoveryNonce((n) => n + 1);
+  }, []);
+
+  // Recover retained ball history via REST if a resync left a delivery gap upon reaching LIVE.
+  useEffect(() => {
+    if (!matchId || connectionStatus !== 'live') {
+      return;
+    }
+    const current = streamRef.current;
+    if (!needsHistoryRecovery(current)) {
+      return;
+    }
+
+    const expectedResyncCount = current.resyncCount;
+    const since = getReconnectSince(current);
+    const controller = new AbortController();
+    let cancelled = false;
+
+    setStream((prev) => {
+      const next = markHistoryRecovering(prev);
+      streamRef.current = next;
+      return next;
+    });
+
+    void fetchBallsRef
+      .current(matchId, since, controller.signal)
+      .then((data) => {
+        if (cancelled || controller.signal.aborted || currentMatchIdRef.current !== matchId) {
+          return;
+        }
+        setStream((prev) => {
+          if (prev.resyncCount !== expectedResyncCount) return prev;
+          const next = applyRecoveredBalls(prev, data);
+          streamRef.current = next;
+          return next;
+        });
+      })
+      .catch((err: unknown) => {
+        if (cancelled || controller.signal.aborted || currentMatchIdRef.current !== matchId) {
+          return;
+        }
+        const msg =
+          err instanceof ApiError ? err.message : 'Unable to recover retained ball history.';
+        setStream((prev) => {
+          if (prev.resyncCount !== expectedResyncCount) return prev;
+          const next = applyHistoryRecoveryError(prev, msg);
+          streamRef.current = next;
+          return next;
+        });
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [matchId, connectionStatus, stream.resyncCount, recoveryNonce]);
 
   useEffect(() => {
     if (!matchId) {
@@ -228,6 +297,7 @@ export function useMatchSocket({
     reconnectAttempt,
     lastError,
     retryNow,
+    retryHistoryRecovery,
     applyExternalSnapshot,
   };
 }

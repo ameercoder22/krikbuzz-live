@@ -328,4 +328,280 @@ describe('useMatchSocket reconnect & replay', () => {
     expect(result.current.stream.scoreSeq).toBe(4);
     expect(result.current.stream.match?.innings1.runs).toBe(19);
   });
+
+  it('recovers retained ball history via REST after overflow resync without advancing cursor over gaps', async () => {
+    vi.useRealTimers();
+    const sockets: FakeWebSocket[] = [];
+    const fetchBalls = vi.fn(async () => ({
+      balls: Array.from({ length: 10 }, (_, i) => makeBall({ seq: i + 1, ballInOver: i + 1 })),
+    }));
+
+    const { result } = renderHook(() =>
+      useMatchSocket({
+        matchId: 'demo',
+        initialMatch: makeMatch({ seq: 2, oldestRetainedSeq: 1 }),
+        wsFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+        buildUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`,
+        fetchBalls,
+      })
+    );
+
+    // Simulate overflow resync(seq=10, oldest=1), then live ball 11 and live boundary 11
+    act(() => {
+      sockets[0].emitOpen();
+      sockets[0].emitMessage({
+        type: 'resync',
+        matchId: 'demo',
+        seq: 10,
+        match: makeMatch({ seq: 10, oldestRetainedSeq: 1 }),
+      });
+      sockets[0].emitMessage(makeBall({ seq: 11, ballInOver: 5 }));
+    });
+
+    // Cursor MUST NOT jump past unrecovered deliveries 1..10
+    expect(result.current.stream.lastBallSeq).toBe(0);
+    expect(result.current.stream.historyStatus).toBe('incomplete');
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([11]);
+    expect(fetchBalls).not.toHaveBeenCalled();
+
+    // Reaching LIVE triggers automatic recovery from since=0
+    await act(async () => {
+      sockets[0].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 11,
+        match: makeMatch({ seq: 11, oldestRetainedSeq: 1 }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchBalls).toHaveBeenCalledTimes(1);
+    expect(fetchBalls).toHaveBeenCalledWith('demo', 0, expect.any(AbortSignal));
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    ]);
+    expect(result.current.stream.lastBallSeq).toBe(11);
+    expect(result.current.stream.historyStatus).toBe('complete');
+  });
+
+  it('marks history truncated when server reports retained history is no longer available', async () => {
+    vi.useRealTimers();
+    const sockets: FakeWebSocket[] = [];
+    const fetchBalls = vi.fn(async () => ({
+      balls: [],
+      truncated: true,
+      oldestRetainedSeq: 11,
+    }));
+
+    const { result } = renderHook(() =>
+      useMatchSocket({
+        matchId: 'demo',
+        initialMatch: makeMatch({ seq: 10, oldestRetainedSeq: 1 }),
+        wsFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+        buildUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`,
+        fetchBalls,
+      })
+    );
+
+    await act(async () => {
+      sockets[0].emitOpen();
+      sockets[0].emitMessage({
+        type: 'resync',
+        matchId: 'demo',
+        seq: 10,
+        match: makeMatch({ seq: 10, oldestRetainedSeq: 1 }),
+      });
+      sockets[0].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 10,
+        match: makeMatch({ seq: 10, oldestRetainedSeq: 1 }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchBalls).toHaveBeenCalledTimes(1);
+    expect(result.current.stream.historyStatus).toBe('truncated');
+    expect(result.current.stream.historyTruncatedBeforeSeq).toBe(11);
+    expect(result.current.stream.balls).toHaveLength(0);
+    expect(result.current.stream.lastBallSeq).toBe(10);
+  });
+
+  it('keeps cursor unadvanced on recovery fetch failure and supports manual retryHistoryRecovery', async () => {
+    vi.useRealTimers();
+    const sockets: FakeWebSocket[] = [];
+    const fetchBalls = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network offline'))
+      .mockResolvedValueOnce({
+        balls: [makeBall({ seq: 1 }), makeBall({ seq: 2 }), makeBall({ seq: 3 })],
+      });
+
+    const { result } = renderHook(() =>
+      useMatchSocket({
+        matchId: 'demo',
+        initialMatch: makeMatch({ seq: 3, oldestRetainedSeq: 1 }),
+        wsFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+        buildUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`,
+        fetchBalls,
+      })
+    );
+
+    await act(async () => {
+      sockets[0].emitOpen();
+      sockets[0].emitMessage({
+        type: 'resync',
+        matchId: 'demo',
+        seq: 3,
+        match: makeMatch({ seq: 3, oldestRetainedSeq: 1 }),
+      });
+      sockets[0].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 3,
+        match: makeMatch({ seq: 3, oldestRetainedSeq: 1 }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchBalls).toHaveBeenCalledTimes(1);
+    expect(result.current.stream.lastBallSeq).toBe(0);
+    expect(getReconnectSince(result.current.stream)).toBe(0);
+    expect(result.current.stream.historyStatus).toBe('incomplete');
+
+    // Manual retry succeeds
+    await act(async () => {
+      result.current.retryHistoryRecovery();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchBalls).toHaveBeenCalledTimes(2);
+    expect(result.current.stream.lastBallSeq).toBe(3);
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1, 2, 3]);
+    expect(result.current.stream.historyStatus).toBe('complete');
+  });
+
+  it('preserves available deliveries and uses recoveryFromSeq on an internal-gap recovery response', async () => {
+    vi.useRealTimers();
+    const sockets: FakeWebSocket[] = [];
+    const fetchBalls = vi.fn(async () => ({
+      balls: [
+        makeBall({ seq: 11, ballInOver: 1 }),
+        makeBall({ seq: 12, ballInOver: 2 }),
+        makeBall({ seq: 14, ballInOver: 4 }),
+        makeBall({ seq: 15, ballInOver: 5 }),
+      ],
+      truncated: true,
+      oldestRetainedSeq: 11,
+      recoveryFromSeq: 14,
+    }));
+
+    const { result } = renderHook(() =>
+      useMatchSocket({
+        matchId: 'demo',
+        initialMatch: makeMatch({ seq: 15, oldestRetainedSeq: 11 }),
+        wsFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+        buildUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`,
+        fetchBalls,
+      })
+    );
+
+    await act(async () => {
+      sockets[0].emitOpen();
+      sockets[0].emitMessage({
+        type: 'resync',
+        matchId: 'demo',
+        seq: 15,
+        match: makeMatch({ seq: 15, oldestRetainedSeq: 11 }),
+      });
+      sockets[0].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 15,
+        match: makeMatch({ seq: 15, oldestRetainedSeq: 11 }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchBalls).toHaveBeenCalledTimes(1);
+    expect(fetchBalls).toHaveBeenCalledWith('demo', 10, expect.any(AbortSignal));
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([11, 12, 14, 15]);
+    expect(result.current.stream.historyStatus).toBe('truncated');
+    expect(result.current.stream.historyTruncatedBeforeSeq).toBe(14);
+    expect(result.current.stream.lastBallSeq).toBe(15);
+  });
+
+  it('preserves available deliveries and advances cursor to match.seq on a trailing-gap recovery response', async () => {
+    vi.useRealTimers();
+    const sockets: FakeWebSocket[] = [];
+    const fetchBalls = vi.fn(async () => ({
+      balls: [
+        makeBall({ seq: 11, ballInOver: 1 }),
+        makeBall({ seq: 12, ballInOver: 2 }),
+      ],
+      truncated: true,
+      oldestRetainedSeq: 11,
+      recoveryFromSeq: 16,
+    }));
+
+    const { result } = renderHook(() =>
+      useMatchSocket({
+        matchId: 'demo',
+        initialMatch: makeMatch({ seq: 15, oldestRetainedSeq: 11 }),
+        wsFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+        buildUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`,
+        fetchBalls,
+      })
+    );
+
+    await act(async () => {
+      sockets[0].emitOpen();
+      sockets[0].emitMessage({
+        type: 'resync',
+        matchId: 'demo',
+        seq: 15,
+        match: makeMatch({ seq: 15, oldestRetainedSeq: 11 }),
+      });
+      sockets[0].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 15,
+        match: makeMatch({ seq: 15, oldestRetainedSeq: 11 }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchBalls).toHaveBeenCalledTimes(1);
+    expect(fetchBalls).toHaveBeenCalledWith('demo', 10, expect.any(AbortSignal));
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([11, 12]);
+    expect(result.current.stream.historyStatus).toBe('truncated');
+    expect(result.current.stream.historyTruncatedBeforeSeq).toBe(16);
+    expect(result.current.stream.lastBallSeq).toBe(15);
+  });
 });

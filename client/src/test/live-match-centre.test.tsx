@@ -1,7 +1,11 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { LiveMatchCentrePage } from '../pages/LiveMatchCentrePage';
-import { createInitialMatchStreamState, applyWsMessage } from '../lib/matchStream';
+import {
+  applyRecoveredBalls,
+  applyWsMessage,
+  createInitialMatchStreamState,
+} from '../lib/matchStream';
 import type { PublicUser, SerializedMatch } from '../types/api';
 
 const MATCH: SerializedMatch = {
@@ -448,5 +452,326 @@ describe('LiveMatchCentrePage', () => {
     expect(screen.getAllByText('Over 1.1: Four').length).toBeGreaterThan(0);
     expect(screen.getByText('Pending legal ball 4')).toBeInTheDocument();
     expect(container.querySelectorAll('span[aria-label]:not([role])')).toHaveLength(0);
+  });
+
+  it('shows honest unavailable-history message when retained balls are truncated and empty', () => {
+    const truncatedMatch: SerializedMatch = { ...MATCH, seq: 10, oldestRetainedSeq: 11 };
+    let stream = createInitialMatchStreamState(truncatedMatch);
+    stream = applyWsMessage(stream, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 10,
+      match: truncatedMatch,
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={null}
+        token={null}
+        onMatchUpdated={vi.fn()}
+      />
+    );
+
+    expect(
+      screen.getByText(/Earlier ball history is no longer retained on the server/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/No retained deliveries in the current cycle yet/i)
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows incomplete history alert and invokes onRetryHistory when Retry History is clicked', () => {
+    const onRetryHistory = vi.fn();
+    let stream = createInitialMatchStreamState(MATCH);
+    stream = applyWsMessage(stream, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 3,
+      match: MATCH,
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        onRetryHistory={onRetryHistory}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={null}
+        token={null}
+        onMatchUpdated={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/Ball history after seq #0 is incomplete/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Retry History/i }));
+    expect(onRetryHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats network failure on simulate as ambiguous, reconciles via GET /api/matches without retrying POST, and disables re-submit', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const advancedMatch: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/simulate') && init?.method === 'POST') {
+        throw new TypeError('Failed to fetch');
+      }
+      if (url === '/api/matches') {
+        return new Response(JSON.stringify({ matches: [advancedMatch] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    globalThis.fetch = fetchMock;
+
+    const onMatchUpdated = vi.fn();
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+    await waitFor(() => {
+      expect(onMatchUpdated).toHaveBeenCalledWith(advancedMatch);
+    });
+
+    const postCalls = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
+    const getCalls = fetchMock.mock.calls.filter(
+      ([url, init]) => String(url) === '/api/matches' && (!init?.method || init.method === 'GET')
+    );
+    expect(postCalls).toHaveLength(1);
+    expect(getCalls).toHaveLength(1);
+
+    expect(
+      screen.getByText(/Simulation response was lost.*advanced from seq #3 to seq #4/i)
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /Allow Next Simulation/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Match State/i }));
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.filter(
+          ([url, init]) => String(url) === '/api/matches' && (!init?.method || init.method === 'GET')
+        )
+      ).toHaveLength(2);
+    });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+  });
+
+  it('treats 500 error on simulate as ambiguous, keeps Simulate Next Ball disabled after Refresh Match State', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/simulate') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ error: 'Internal server error' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/api/matches') {
+        return new Response(JSON.stringify({ matches: [MATCH] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    globalThis.fetch = fetchMock;
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/original request may still commit.*currently seq #3.*does not prove the request failed/i)
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /Allow Next Simulation/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Match State/i }));
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url) === '/api/matches')
+      ).toHaveLength(2);
+    });
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    expect(
+      screen.getByText(/original request may still commit.*currently seq #3.*does not prove the request failed/i)
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+  });
+
+  it('treats definite 403/409 rejection as unsuccessful without reconciling and allows another simulation attempt', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const nextMatch: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'This instance does not hold the active simulator lease' }), {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ball: { ...buildPopulatedStream().balls[0], seq: 4, ballInOver: 4 },
+            match: nextMatch,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+    globalThis.fetch = fetchMock;
+
+    const onMatchUpdated = vi.fn();
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/does not hold the active simulator lease/i)
+      ).toBeInTheDocument();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+    await waitFor(() => {
+      expect(onMatchUpdated).toHaveBeenCalledWith(nextMatch);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/Delivered seq #4/i)).toBeInTheDocument();
+  });
+
+  it('renders available deliveries and an accurate partial-history notice for an internal truncated gap', () => {
+    const match15: SerializedMatch = { ...MATCH, seq: 15, oldestRetainedSeq: 11 };
+    const sampleBall = buildPopulatedStream().balls[0];
+    let stream = createInitialMatchStreamState(match15);
+    stream = applyWsMessage(stream, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 15,
+      match: match15,
+    });
+    stream = applyRecoveredBalls(stream, {
+      balls: [
+        { ...sampleBall, seq: 11, over: 2, ballInOver: 5, commentary: 'Ball eleven' },
+        { ...sampleBall, seq: 12, over: 2, ballInOver: 6, commentary: 'Ball twelve' },
+        { ...sampleBall, seq: 14, over: 3, ballInOver: 2, commentary: 'Ball fourteen' },
+        { ...sampleBall, seq: 15, over: 3, ballInOver: 3, commentary: 'Ball fifteen' },
+      ],
+      truncated: true,
+      oldestRetainedSeq: 11,
+      recoveryFromSeq: 14,
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        onRetryHistory={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={null}
+        token={null}
+        onMatchUpdated={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Ball eleven')).toBeInTheDocument();
+    expect(screen.getByText('Ball twelve')).toBeInTheDocument();
+    expect(screen.getByText('Ball fourteen')).toBeInTheDocument();
+    expect(screen.getByText('Ball fifteen')).toBeInTheDocument();
+    expect(
+      screen.getByText('Delivery history contains gaps. The latest continuous section resumes at seq #14.')
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Retry History/i })).not.toBeInTheDocument();
   });
 });

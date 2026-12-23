@@ -1,6 +1,8 @@
-import type { SerializedBall, SerializedMatch, ServerWsMessage } from '../types/api';
+import type { BallsResponse, SerializedBall, SerializedMatch, ServerWsMessage } from '../types/api';
 
 export const MAX_CLIENT_BALLS = 500;
+
+export type HistoryStatus = 'complete' | 'recovering' | 'truncated' | 'incomplete';
 
 export interface MatchStreamState {
   match: SerializedMatch | null;
@@ -13,6 +15,11 @@ export interface MatchStreamState {
   hasResynced: boolean;
   resyncCount: number;
   lastMessageAt: string | null;
+  historyStatus: HistoryStatus;
+  historyGapFromSeq: number | null;
+  historyGapToSeq: number | null;
+  historyError: string | null;
+  historyTruncatedBeforeSeq: number | null;
 }
 
 export function createInitialMatchStreamState(
@@ -31,6 +38,11 @@ export function createInitialMatchStreamState(
     hasResynced: false,
     resyncCount: 0,
     lastMessageAt: null,
+    historyStatus: 'complete',
+    historyGapFromSeq: null,
+    historyGapToSeq: null,
+    historyError: null,
+    historyTruncatedBeforeSeq: null,
   };
 }
 
@@ -84,6 +96,44 @@ export function applyWsMessage(
   switch (msg.type) {
     case 'resync': {
       const nextSince = Math.max(0, msg.match.oldestRetainedSeq - 1);
+      if (msg.match.seq === 0) {
+        return {
+          match: msg.match,
+          scoreSeq: msg.match.seq,
+          scoreCycle: msg.match.cycle,
+          balls: [],
+          seenSeqs: new Set<number>(),
+          lastBallSeq: nextSince,
+          activeCycle: msg.match.cycle,
+          hasResynced: true,
+          resyncCount: state.resyncCount + 1,
+          lastMessageAt: receivedAtIso,
+          historyStatus: 'complete',
+          historyGapFromSeq: null,
+          historyGapToSeq: null,
+          historyError: null,
+          historyTruncatedBeforeSeq: null,
+        };
+      }
+      if (msg.match.oldestRetainedSeq > msg.match.seq) {
+        return {
+          match: msg.match,
+          scoreSeq: msg.match.seq,
+          scoreCycle: msg.match.cycle,
+          balls: [],
+          seenSeqs: new Set<number>(),
+          lastBallSeq: Math.min(nextSince, msg.match.seq),
+          activeCycle: msg.match.cycle,
+          hasResynced: true,
+          resyncCount: state.resyncCount + 1,
+          lastMessageAt: receivedAtIso,
+          historyStatus: 'truncated',
+          historyGapFromSeq: null,
+          historyGapToSeq: null,
+          historyError: null,
+          historyTruncatedBeforeSeq: msg.match.oldestRetainedSeq,
+        };
+      }
       return {
         match: msg.match,
         scoreSeq: msg.match.seq,
@@ -95,6 +145,12 @@ export function applyWsMessage(
         hasResynced: true,
         resyncCount: state.resyncCount + 1,
         lastMessageAt: receivedAtIso,
+        historyStatus: 'incomplete',
+        historyGapFromSeq: msg.match.oldestRetainedSeq,
+        historyGapToSeq: msg.match.seq,
+        historyError: null,
+        historyTruncatedBeforeSeq:
+          msg.match.oldestRetainedSeq > 1 ? msg.match.oldestRetainedSeq : null,
       };
     }
 
@@ -111,15 +167,43 @@ export function applyWsMessage(
       const nextCycle =
         state.activeCycle === null ? msg.cycle : Math.max(state.activeCycle, msg.cycle);
 
+      let nextLastBallSeq = state.lastBallSeq;
+      let nextHistoryStatus = state.historyStatus;
+      let nextHistoryGapFromSeq = state.historyGapFromSeq;
+      let nextHistoryGapToSeq = state.historyGapToSeq;
+      let nextHistoryError = state.historyError;
+
+      if (state.historyGapFromSeq !== null) {
+        while (nextSeen.has(nextLastBallSeq + 1)) {
+          nextLastBallSeq += 1;
+        }
+        if (state.historyGapToSeq !== null && nextLastBallSeq >= state.historyGapToSeq) {
+          nextHistoryGapFromSeq = null;
+          nextHistoryGapToSeq = null;
+          nextHistoryError = null;
+          nextHistoryStatus = state.historyTruncatedBeforeSeq !== null ? 'truncated' : 'complete';
+        } else {
+          nextHistoryGapFromSeq = nextLastBallSeq + 1;
+          nextHistoryGapToSeq = state.historyGapToSeq;
+          nextHistoryStatus = state.historyStatus;
+        }
+      } else {
+        nextLastBallSeq = Math.max(state.lastBallSeq, msg.seq);
+      }
+
       // Do NOT advance match/scoreSeq from a ball delivery; only authoritative
       // score/resync/live snapshots may update the scoreboard state.
       return {
         ...state,
         balls: nextBalls,
         seenSeqs: nextSeen,
-        lastBallSeq: msg.seq,
+        lastBallSeq: nextLastBallSeq,
         activeCycle: nextCycle,
         lastMessageAt: receivedAtIso,
+        historyStatus: nextHistoryStatus,
+        historyGapFromSeq: nextHistoryGapFromSeq,
+        historyGapToSeq: nextHistoryGapToSeq,
+        historyError: nextHistoryError,
       };
     }
 
@@ -179,5 +263,132 @@ export function applyMatchSnapshot(
     scoreSeq: match.seq,
     scoreCycle: match.cycle,
     activeCycle: Math.max(state.activeCycle ?? match.cycle, match.cycle),
+  };
+}
+
+export function needsHistoryRecovery(state: MatchStreamState): boolean {
+  return state.historyGapFromSeq !== null;
+}
+
+export function markHistoryRecovering(state: MatchStreamState): MatchStreamState {
+  if (state.historyGapFromSeq === null) {
+    return state;
+  }
+  return {
+    ...state,
+    historyStatus: 'recovering',
+    historyError: null,
+  };
+}
+
+export function applyHistoryRecoveryError(
+  state: MatchStreamState,
+  errorMessage: string
+): MatchStreamState {
+  if (state.historyGapFromSeq === null) {
+    return state;
+  }
+  return {
+    ...state,
+    historyStatus: 'incomplete',
+    historyError: errorMessage,
+  };
+}
+
+export function applyRecoveredBalls(
+  state: MatchStreamState,
+  response: BallsResponse,
+  receivedAtIso: string = new Date().toISOString()
+): MatchStreamState {
+  const bySeq = new Map<number, SerializedBall>();
+  for (const ball of state.balls) {
+    bySeq.set(ball.seq, ball);
+  }
+  for (const ball of response.balls) {
+    const existing = bySeq.get(ball.seq);
+    if (!existing) {
+      bySeq.set(ball.seq, ball);
+    } else if (!existing.commentary && ball.commentary) {
+      bySeq.set(ball.seq, { ...existing, commentary: ball.commentary });
+    }
+  }
+
+  let nextActiveCycle = state.activeCycle;
+  if (state.match) {
+    nextActiveCycle =
+      nextActiveCycle === null ? state.match.cycle : Math.max(nextActiveCycle, state.match.cycle);
+  }
+  for (const ball of response.balls) {
+    nextActiveCycle =
+      nextActiveCycle === null ? ball.cycle : Math.max(nextActiveCycle, ball.cycle);
+  }
+
+  const mergedSorted = [...bySeq.values()]
+    .filter((b) => nextActiveCycle === null || b.cycle === nextActiveCycle)
+    .sort((a, b) => a.seq - b.seq);
+  const nextBalls =
+    mergedSorted.length > MAX_CLIENT_BALLS
+      ? mergedSorted.slice(mergedSorted.length - MAX_CLIENT_BALLS)
+      : mergedSorted;
+
+  const rawSeen = new Set(state.seenSeqs);
+  for (const ball of response.balls) {
+    rawSeen.add(ball.seq);
+  }
+
+  let nextTruncatedBefore = state.historyTruncatedBeforeSeq;
+  let nextLastBallSeq = state.lastBallSeq;
+
+  const recoveryBoundary = response.recoveryFromSeq ?? response.oldestRetainedSeq;
+  if (response.truncated && typeof recoveryBoundary === 'number') {
+    nextTruncatedBefore = Math.max(nextTruncatedBefore ?? 0, recoveryBoundary);
+    const knownCap = Math.max(state.match?.seq ?? 0, state.historyGapToSeq ?? 0, state.lastBallSeq);
+    const prunedFloor = Math.min(Math.max(0, recoveryBoundary - 1), knownCap);
+    nextLastBallSeq = Math.max(nextLastBallSeq, prunedFloor);
+  }
+
+  while (rawSeen.has(nextLastBallSeq + 1)) {
+    nextLastBallSeq += 1;
+  }
+
+  const nextSeen = new Set<number>();
+  for (const ball of nextBalls) {
+    nextSeen.add(ball.seq);
+  }
+  for (const seq of rawSeen) {
+    if (seq > nextLastBallSeq) {
+      nextSeen.add(seq);
+    }
+  }
+
+  const targetSeq = state.historyGapToSeq ?? state.match?.seq ?? 0;
+  if (nextLastBallSeq >= targetSeq) {
+    return {
+      ...state,
+      balls: nextBalls,
+      seenSeqs: nextSeen,
+      lastBallSeq: nextLastBallSeq,
+      activeCycle: nextActiveCycle,
+      lastMessageAt: receivedAtIso,
+      historyStatus: nextTruncatedBefore !== null ? 'truncated' : 'complete',
+      historyGapFromSeq: null,
+      historyGapToSeq: null,
+      historyError: null,
+      historyTruncatedBeforeSeq: nextTruncatedBefore,
+    };
+  }
+
+  return {
+    ...state,
+    balls: nextBalls,
+    seenSeqs: nextSeen,
+    lastBallSeq: nextLastBallSeq,
+    activeCycle: nextActiveCycle,
+    lastMessageAt: receivedAtIso,
+    historyStatus: 'incomplete',
+    historyGapFromSeq: nextLastBallSeq + 1,
+    historyGapToSeq: targetSeq,
+    historyError: 'Some retained deliveries could not be recovered from the server.',
+    historyTruncatedBeforeSeq: nextTruncatedBefore,
   };
 }

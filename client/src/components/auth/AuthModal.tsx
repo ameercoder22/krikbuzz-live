@@ -175,8 +175,7 @@ export function AuthModal() {
           role="tabpanel"
           id={`auth-mode-panel-${modalMode}`}
           aria-labelledby={`auth-mode-tab-${modalMode}`}
-          tabIndex={0}
-          className="flex flex-col gap-4 focus:outline-none"
+          className="flex flex-col gap-4"
         >
           {errorMessage ? (
             <div
