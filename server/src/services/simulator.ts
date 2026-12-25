@@ -4,6 +4,7 @@ import { env } from '../config/env.js';
 import { Match, type IMatch } from '../models/Match.js';
 import { Ball, type IBall } from '../models/Ball.js';
 import { Prediction } from '../models/Prediction.js';
+import { SimulationRequest, type ISimulationRequest } from '../models/SimulationRequest.js';
 import { SimulatorLease } from '../models/SimulatorLease.js';
 import { withMatchLock } from './lock.js';
 import {
@@ -27,6 +28,88 @@ import { matchHub, serializeBall, serializeMatch, type MatchHub } from './realti
 const MAX_TX_RETRIES = 3;
 const MAX_COMMIT_RETRIES = 3;
 const MAX_VERIFY_RETRIES = 3;
+const activeSimulationRequests = new Map<string, number>();
+
+function simulationRequestKey(matchId: string, requestId: string): string {
+  return `${matchId}:${requestId}`;
+}
+
+export async function findCommittedSimulationRequest(
+  matchId: string,
+  requestId: string
+): Promise<{ ball: IBall; match: IMatch; requestId: string } | null> {
+  const existing = await SimulationRequest.findOne({ matchId, requestId }).lean<ISimulationRequest>();
+  if (!existing) {
+    return null;
+  }
+
+  const [currentMatch, existingBall] = await Promise.all([
+    Match.findById(matchId).lean<IMatch>(),
+    Ball.findOne({ matchId, seq: existing.ballSeq }).lean<IBall>(),
+  ]);
+
+  if (!currentMatch) {
+    return null;
+  }
+
+  return {
+    ball: (existingBall ?? existing.ball) as unknown as IBall,
+    match: currentMatch,
+    requestId: existing.requestId,
+  };
+}
+
+export async function getSimulationRequestStatus(
+  matchId: string,
+  requestId: string
+): Promise<
+  | { status: 'committed'; requestId: string; ball: IBall; match: IMatch }
+  | { status: 'pending' | 'not_found'; requestId: string; match: IMatch }
+  | null
+> {
+  const committed = await findCommittedSimulationRequest(matchId, requestId);
+  if (committed) {
+    return {
+      status: 'committed',
+      requestId: committed.requestId,
+      ball: committed.ball,
+      match: committed.match,
+    };
+  }
+
+  const match = await Match.findById(matchId).lean<IMatch>();
+  if (!match) {
+    return null;
+  }
+
+  const key = simulationRequestKey(matchId, requestId);
+  if ((activeSimulationRequests.get(key) ?? 0) > 0) {
+    return {
+      status: 'pending',
+      requestId,
+      match,
+    };
+  }
+
+  // Re-check after observing zero active requests: the request may have committed and
+  // decremented its active counter after the initial receipt lookup returned null.
+  const recheckedCommitted = await findCommittedSimulationRequest(matchId, requestId);
+  if (recheckedCommitted) {
+    return {
+      status: 'committed',
+      requestId: recheckedCommitted.requestId,
+      ball: recheckedCommitted.ball,
+      match: recheckedCommitted.match,
+    };
+  }
+
+  const inFlightAfterRecheck = (activeSimulationRequests.get(key) ?? 0) > 0;
+  return {
+    status: inFlightAfterRecheck ? 'pending' : 'not_found',
+    requestId,
+    match,
+  };
+}
 
 function isTransientTxError(err: unknown): boolean {
   const e = err as { code?: number; errorLabels?: string[] };
@@ -235,6 +318,7 @@ export interface SimulateBallOptions {
   maxOvers?: number;
   hub?: MatchHub;
   maxRetries?: number;
+  requestId?: string;
   lease?: Pick<LeaseInfo, 'ownerId' | 'fencingToken'>;
   injectAfterBallInsert?: () => Promise<void>;
   commitFn?: (session: mongoose.ClientSession) => Promise<void>;
@@ -242,6 +326,10 @@ export interface SimulateBallOptions {
     matchId: string,
     seq: number
   ) => Promise<{ ball: IBall | null; match: IMatch | null }>;
+  verifyCommittedRequest?: (
+    matchId: string,
+    requestId: string
+  ) => Promise<{ ball: IBall; match: IMatch; requestId: string } | null>;
   fetchMissedBalls?: (matchId: string, afterSeq: number, beforeSeq: number) => Promise<IBall[]>;
   computeLeaderboard?: (
     matchId: string,
@@ -256,7 +344,14 @@ export interface SimulateBallOptions {
 export async function executeBallTransaction(
   matchId: string,
   options: SimulateBallOptions = {}
-): Promise<{ ball: IBall; match: IMatch }> {
+): Promise<{ ball: IBall; match: IMatch; replayed?: boolean }> {
+  if (options.requestId) {
+    const existing = await findCommittedSimulationRequest(matchId, options.requestId);
+    if (existing) {
+      return { ball: existing.ball, match: existing.match, replayed: true };
+    }
+  }
+
   const maxOvers = options.maxOvers ?? env.INNINGS_MAX_OVERS;
   const hub = options.hub ?? matchHub;
   const maxRetries = options.maxRetries ?? MAX_TX_RETRIES;
@@ -266,6 +361,7 @@ export async function executeBallTransaction(
   let updatedMatch = null as IMatch | null;
   let overEndedCycle = null as number | null;
   const commitFn = options.commitFn ?? ((s: mongoose.ClientSession) => commitTransactionWithRetry(s));
+  const verifyCommittedRequest = options.verifyCommittedRequest ?? findCommittedSimulationRequest;
   const verifyCommittedBall =
     options.verifyCommittedBall ??
     (async (id: string, seq: number) => {
@@ -325,6 +421,20 @@ export async function executeBallTransaction(
         ],
         { session }
       );
+
+      if (options.requestId) {
+        await SimulationRequest.create(
+          [
+            {
+              matchId,
+              requestId: options.requestId,
+              ballSeq: applied.ballRecord.seq,
+              ball: serializeBall(createdBall),
+            },
+          ],
+          { session }
+        );
+      }
 
       if (options.injectAfterBallInsert) {
         await options.injectAfterBallInsert();
@@ -392,18 +502,36 @@ export async function executeBallTransaction(
 
         for (let verifyAttempt = 1; verifyAttempt <= MAX_VERIFY_RETRIES; verifyAttempt++) {
           try {
-            const verified = await verifyCommittedBall(matchId, attemptedSeq);
-            if (verified.ball) {
-              sawCommittedBall = true;
-              if (verified.match && verified.match.seq >= attemptedSeq) {
-                savedBall = verified.ball;
-                updatedMatch = verified.match;
-                overEndedCycle = attemptedOverEndedCycle;
+            if (options.requestId) {
+              // When a requestId is present, require the exact SimulationRequest receipt so a
+              // failover worker's commit at the same seq can never be returned for this request.
+              const committed = await verifyCommittedRequest(matchId, options.requestId);
+              if (committed) {
+                sawCommittedBall = true;
+                if (committed.match && committed.match.seq >= committed.ball.seq) {
+                  savedBall = committed.ball;
+                  updatedMatch = committed.match;
+                  overEndedCycle = attemptedOverEndedCycle;
+                  break;
+                }
+              } else {
+                // Receipt not found in DB -> this requestId did not commit
                 break;
               }
             } else {
-              // Ball not found in DB -> did not commit
-              break;
+              const verified = await verifyCommittedBall(matchId, attemptedSeq);
+              if (verified.ball) {
+                sawCommittedBall = true;
+                if (verified.match && verified.match.seq >= attemptedSeq) {
+                  savedBall = verified.ball;
+                  updatedMatch = verified.match;
+                  overEndedCycle = attemptedOverEndedCycle;
+                  break;
+                }
+              } else {
+                // Ball not found in DB -> did not commit
+                break;
+              }
             }
           } catch {
             verifyFailed = true;
@@ -428,6 +556,12 @@ export async function executeBallTransaction(
 
       if (session.inTransaction()) {
         await session.abortTransaction();
+      }
+      if (options.requestId && (err as { code?: number })?.code === 11000) {
+        const existing = await findCommittedSimulationRequest(matchId, options.requestId);
+        if (existing) {
+          return { ball: existing.ball, match: existing.match, replayed: true };
+        }
       }
       if (err instanceof LeaseNotHeldError) {
         // Authority lost: never run reconcile or write a Match snapshot
@@ -515,8 +649,23 @@ export async function executeBallTransaction(
 export async function simulateNextBall(
   matchId: string,
   options: SimulateBallOptions = {}
-): Promise<{ ball: IBall; match: IMatch }> {
-  return withMatchLock(matchId, () => executeBallTransaction(matchId, options));
+): Promise<{ ball: IBall; match: IMatch; replayed?: boolean }> {
+  if (!options.requestId) {
+    return withMatchLock(matchId, () => executeBallTransaction(matchId, options));
+  }
+
+  const key = simulationRequestKey(matchId, options.requestId);
+  activeSimulationRequests.set(key, (activeSimulationRequests.get(key) ?? 0) + 1);
+  try {
+    return await withMatchLock(matchId, () => executeBallTransaction(matchId, options));
+  } finally {
+    const remaining = (activeSimulationRequests.get(key) ?? 1) - 1;
+    if (remaining <= 0) {
+      activeSimulationRequests.delete(key);
+    } else {
+      activeSimulationRequests.set(key, remaining);
+    }
+  }
 }
 
 export async function computeCycleLeaderboard(

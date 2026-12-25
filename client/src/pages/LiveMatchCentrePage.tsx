@@ -1,5 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, fetchMatches, triggerSimulateBall } from '../lib/api';
+import {
+  ApiError,
+  fetchMatches,
+  fetchSimulationRequestStatus,
+  triggerSimulateBall,
+} from '../lib/api';
+import {
+  clearPendingSimulation,
+  createSimulationRequestId,
+  readPendingSimulations,
+  subscribePendingSimulations,
+  writePendingSimulation,
+  type PendingSimulationRecord,
+} from '../lib/pendingSimulation';
 import {
   formatEconomy,
   formatFactualDelivery,
@@ -34,6 +47,7 @@ interface LiveMatchCentrePageProps {
   user: PublicUser | null;
   token: string | null;
   onMatchUpdated: (match: SerializedMatch) => void;
+  onAuthoritativeSnapshot?: (match: SerializedMatch, expectedRollbackEpoch: number) => void;
 }
 
 const MATCH_TABS = [
@@ -74,7 +88,22 @@ function getDeliveryRuns(ball: SerializedBall): number {
 }
 
 function isDefiniteRejection(err: unknown): err is ApiError {
-  return err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408;
+  return (
+    err instanceof ApiError &&
+    err.status >= 400 &&
+    err.status < 500 &&
+    err.status !== 408 &&
+    err.status !== 409 &&
+    err.status !== 429
+  );
+}
+
+function buildPendingWarningMessage(records: PendingSimulationRecord[]): string {
+  const head = records[0];
+  if (records.length > 1) {
+    return `${records.length} simulation requests are still unconfirmed (checking ${head.requestId.slice(0, 8)}… first). Simulation stays disabled until all outcomes are confirmed.`;
+  }
+  return `A previous simulation request (${head.requestId.slice(0, 8)}…) is still unconfirmed. Checking authoritative request status…`;
 }
 
 export function LiveMatchCentrePage({
@@ -91,42 +120,138 @@ export function LiveMatchCentrePage({
   user,
   token,
   onMatchUpdated,
+  onAuthoritativeSnapshot,
 }: LiveMatchCentrePageProps) {
   const [activeTab, setActiveTab] = useState<'overview' | 'scorecard'>('overview');
   const [simulating, setSimulating] = useState(false);
   const [simReconciling, setSimReconciling] = useState(false);
-  const [simAmbiguous, setSimAmbiguous] = useState<{
-    preSubmitSeq: number;
-    preSubmitCycle: number;
-  } | null>(null);
+  const [simPendingList, setSimPendingList] = useState<PendingSimulationRecord[]>(() =>
+    readPendingSimulations(matchId)
+  );
+  const activePending = simPendingList[0] ?? null;
   const [simFeedback, setSimFeedback] = useState<{
     kind: 'ok' | 'error' | 'warning';
     message: string;
-  } | null>(null);
+  } | null>(() => {
+    const persisted = readPendingSimulations(matchId);
+    if (persisted.length === 0) return null;
+    return {
+      kind: 'warning',
+      message: buildPendingWarningMessage(persisted),
+    };
+  });
 
   const isMountedRef = useRef(true);
   const activeMatchIdRef = useRef(matchId);
+  const rollbackEpochRef = useRef(stream.rollbackEpoch);
+  rollbackEpochRef.current = stream.rollbackEpoch;
   const simRequestIdRef = useRef(0);
-  const reconcileControllerRef = useRef<AbortController | null>(null);
+  const simulatingRef = useRef(false);
+  const activeReconcileRef = useRef<{
+    controller: AbortController;
+    matchId: string;
+    requestId: string;
+    runId: number;
+  } | null>(null);
+  const reconcileRunIdRef = useRef(0);
+  const reconciledOnLoadKeyRef = useRef<string | null>(null);
+
+  const isAdmin = user?.role === 'admin' && Boolean(token);
+
+  function abortActiveReconciliation(clearState = true): void {
+    reconcileRunIdRef.current += 1;
+    const active = activeReconcileRef.current;
+    if (active) {
+      activeReconcileRef.current = null;
+      active.controller.abort();
+      if (clearState && isMountedRef.current) {
+        setSimReconciling(false);
+      }
+    }
+  }
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      reconcileControllerRef.current?.abort();
+      abortActiveReconciliation(false);
     };
   }, []);
 
   useEffect(() => {
     activeMatchIdRef.current = matchId;
     simRequestIdRef.current += 1;
-    reconcileControllerRef.current?.abort();
-    reconcileControllerRef.current = null;
+    abortActiveReconciliation(false);
+    reconciledOnLoadKeyRef.current = null;
+    simulatingRef.current = false;
+    const persisted = readPendingSimulations(matchId);
     setSimulating(false);
     setSimReconciling(false);
-    setSimAmbiguous(null);
-    setSimFeedback(null);
+    setSimPendingList(persisted);
+    setSimFeedback(
+      persisted.length > 0
+        ? {
+            kind: 'warning',
+            message: buildPendingWarningMessage(persisted),
+          }
+        : null
+    );
   }, [matchId]);
+
+  useEffect(() => {
+    return subscribePendingSimulations(matchId, (records) => {
+      if (!isMountedRef.current || activeMatchIdRef.current !== matchId) {
+        return;
+      }
+      const activeReconcile = activeReconcileRef.current;
+      const invalidatedActiveReconcile = Boolean(
+        activeReconcile &&
+          activeReconcile.matchId === matchId &&
+          !records.some((r) => r.requestId === activeReconcile.requestId)
+      );
+      if (invalidatedActiveReconcile) {
+        abortActiveReconciliation(true);
+      }
+      if (
+        reconciledOnLoadKeyRef.current &&
+        reconciledOnLoadKeyRef.current.startsWith(`${matchId}:`) &&
+        !records.some((r) => `${matchId}:${r.requestId}` === reconciledOnLoadKeyRef.current)
+      ) {
+        reconciledOnLoadKeyRef.current = null;
+      }
+      setSimPendingList(records);
+      if (simulatingRef.current && !invalidatedActiveReconcile) {
+        return;
+      }
+      if (records.length > 0) {
+        setSimFeedback({
+          kind: 'warning',
+          message: buildPendingWarningMessage(records),
+        });
+      } else {
+        setSimFeedback((prev) => (prev?.kind === 'warning' ? null : prev));
+      }
+    });
+  }, [matchId]);
+
+  useEffect(() => {
+    if (
+      !isAdmin ||
+      !token ||
+      simulating ||
+      simulatingRef.current ||
+      !activePending ||
+      activePending.matchId !== matchId
+    ) {
+      return;
+    }
+    const key = `${matchId}:${activePending.requestId}`;
+    if (reconciledOnLoadKeyRef.current === key) {
+      return;
+    }
+    reconciledOnLoadKeyRef.current = key;
+    void reconcilePendingSimulation(activePending, simRequestIdRef.current);
+  }, [isAdmin, token, simulating, activePending, matchId]);
 
   const match = stream.match;
   const balls = stream.balls;
@@ -163,34 +288,117 @@ export function LiveMatchCentrePage({
     [currentCycleBalls]
   );
 
-  async function reconcileAuthoritativeMatch(
-    targetMatchId: string,
-    preSubmitCycle: number,
-    preSubmitSeq: number,
+  function emitMatchSnapshot(updated: SerializedMatch, expectedRollbackEpoch: number): void {
+    if (rollbackEpochRef.current !== expectedRollbackEpoch) {
+      return;
+    }
+    if (onAuthoritativeSnapshot) {
+      onAuthoritativeSnapshot(updated, expectedRollbackEpoch);
+    } else {
+      onMatchUpdated(updated);
+    }
+  }
+
+  async function reconcilePendingSimulation(
+    record: PendingSimulationRecord,
     reqId: number
   ) {
-    reconcileControllerRef.current?.abort();
+    const startRollbackEpoch = rollbackEpochRef.current;
+    abortActiveReconciliation(false);
     const controller = new AbortController();
-    reconcileControllerRef.current = controller;
+    const runId = ++reconcileRunIdRef.current;
+    activeReconcileRef.current = {
+      controller,
+      matchId: record.matchId,
+      requestId: record.requestId,
+      runId,
+    };
     setSimReconciling(true);
+
+    const isStale = () =>
+      !isMountedRef.current ||
+      activeMatchIdRef.current !== record.matchId ||
+      simRequestIdRef.current !== reqId ||
+      controller.signal.aborted ||
+      activeReconcileRef.current?.runId !== runId ||
+      !readPendingSimulations(record.matchId).some((r) => r.requestId === record.requestId);
+
     try {
+      if (token) {
+        try {
+          const statusRes = await fetchSimulationRequestStatus(
+            record.matchId,
+            record.requestId,
+            token,
+            controller.signal
+          );
+          if (isStale()) {
+            return;
+          }
+          if (statusRes.status === 'committed') {
+            clearPendingSimulation(record.matchId, record.requestId);
+            const remaining = readPendingSimulations(record.matchId);
+            setSimPendingList(remaining);
+            emitMatchSnapshot(statusRes.match, startRollbackEpoch);
+            if (remaining.length > 0) {
+              setSimFeedback({
+                kind: 'warning',
+                message: `Confirmed delivery seq #${statusRes.ball.seq} (${statusRes.ball.over}.${statusRes.ball.ballInOver}), but ${remaining.length} other simulation request${remaining.length === 1 ? '' : 's'} remain unconfirmed.`,
+              });
+            } else {
+              setSimFeedback({
+                kind: 'ok',
+                message: `Confirmed delivery seq #${statusRes.ball.seq} (${statusRes.ball.over}.${statusRes.ball.ballInOver}).`,
+              });
+            }
+            return;
+          }
+          emitMatchSnapshot(statusRes.match, startRollbackEpoch);
+          const otherCount = readPendingSimulations(record.matchId).filter(
+            (r) => r.requestId !== record.requestId
+          ).length;
+          const otherSuffix =
+            otherCount > 0
+              ? ` (${otherCount} more unconfirmed request${otherCount === 1 ? '' : 's'} remain for this match.)`
+              : '';
+          if (statusRes.status === 'pending') {
+            setSimFeedback({
+              kind: 'warning',
+              message: `Simulation request (${record.requestId.slice(0, 8)}…) is still processing on the server. Simulation stays disabled until its outcome is confirmed.${otherSuffix}`,
+            });
+            return;
+          }
+          const advanced =
+            statusRes.match.cycle > record.preSubmitCycle ||
+            statusRes.match.seq > record.preSubmitSeq;
+          setSimFeedback({
+            kind: 'warning',
+            message: advanced
+              ? `Simulation request (${record.requestId.slice(0, 8)}…) is not confirmed on the server even though match state advanced from seq #${record.preSubmitSeq} to seq #${statusRes.match.seq}. You can safely retry the pending request using the same request ID.${otherSuffix}`
+              : `Simulation request (${record.requestId.slice(0, 8)}…) is not confirmed on the server (currently seq #${statusRes.match.seq}). It may not have reached the server or may have rolled back. You can safely retry the pending request using the same request ID.${otherSuffix}`,
+          });
+          return;
+        } catch {
+          if (isStale()) {
+            return;
+          }
+          // Fall back to authoritative match snapshot check if status endpoint is unavailable.
+        }
+      }
+
       const data = await fetchMatches(controller.signal);
-      if (
-        !isMountedRef.current ||
-        activeMatchIdRef.current !== targetMatchId ||
-        simRequestIdRef.current !== reqId ||
-        controller.signal.aborted
-      ) {
+      if (isStale()) {
         return;
       }
-      const latest = data.matches.find((m) => m.id === targetMatchId);
+      const latest = data.matches.find((m) => m.id === record.matchId);
       if (latest) {
-        onMatchUpdated(latest);
-        const advanced = latest.cycle > preSubmitCycle || latest.seq > preSubmitSeq;
+        emitMatchSnapshot(latest, startRollbackEpoch);
+        const advanced =
+          latest.cycle > record.preSubmitCycle || latest.seq > record.preSubmitSeq;
         setSimFeedback({
           kind: 'warning',
           message: advanced
-            ? `Simulation response was lost; this request's outcome could not be confirmed directly. Authoritative match state has advanced from seq #${preSubmitSeq} to seq #${latest.seq}. Simulation stays disabled to prevent a duplicate delivery.`
+            ? `Simulation response was lost; this request's outcome could not be confirmed directly. Authoritative match state has advanced from seq #${record.preSubmitSeq} to seq #${latest.seq}. Simulation stays disabled to prevent a duplicate delivery.`
             : `Simulation response was lost; the original request may still commit on the server. Authoritative match state is currently seq #${latest.seq}, which does not prove the request failed. Simulation stays disabled to prevent a duplicate delivery.`,
         });
       } else {
@@ -201,12 +409,7 @@ export function LiveMatchCentrePage({
         });
       }
     } catch {
-      if (
-        !isMountedRef.current ||
-        activeMatchIdRef.current !== targetMatchId ||
-        simRequestIdRef.current !== reqId ||
-        controller.signal.aborted
-      ) {
+      if (isStale()) {
         return;
       }
       setSimFeedback({
@@ -215,28 +418,56 @@ export function LiveMatchCentrePage({
           'Simulation response was lost and authoritative match state could not be verified. The original request may still have been committed on the server. Simulation stays disabled to prevent a duplicate delivery.',
       });
     } finally {
-      if (
-        isMountedRef.current &&
-        activeMatchIdRef.current === targetMatchId &&
-        simRequestIdRef.current === reqId &&
-        reconcileControllerRef.current === controller
-      ) {
-        setSimReconciling(false);
-        reconcileControllerRef.current = null;
+      if (activeReconcileRef.current?.runId === runId) {
+        activeReconcileRef.current = null;
+        if (isMountedRef.current) {
+          setSimReconciling(false);
+        }
       }
     }
   }
 
   async function handleSimulate() {
-    if (!token || !match || match.id !== matchId || simAmbiguous) return;
+    if (!token || !match || match.id !== matchId || activePending) return;
     const targetMatchId = match.id;
-    const preSubmitSeq = match.seq;
-    const preSubmitCycle = match.cycle;
+    const existingPending = readPendingSimulations(targetMatchId);
+    if (existingPending.length > 0) {
+      const reqId = ++simRequestIdRef.current;
+      reconciledOnLoadKeyRef.current = `${targetMatchId}:${existingPending[0].requestId}`;
+      setSimPendingList(existingPending);
+      setSimFeedback({
+        kind: 'warning',
+        message: buildPendingWarningMessage(existingPending),
+      });
+      await reconcilePendingSimulation(existingPending[0], reqId);
+      return;
+    }
+
+    const record: PendingSimulationRecord = {
+      matchId: targetMatchId,
+      requestId: createSimulationRequestId(),
+      preSubmitSeq: match.seq,
+      preSubmitCycle: match.cycle,
+      createdAt: new Date().toISOString(),
+    };
     const reqId = ++simRequestIdRef.current;
+    const startRollbackEpoch = rollbackEpochRef.current;
+    simulatingRef.current = true;
+    const persisted = writePendingSimulation(record);
+    if (!persisted) {
+      simulatingRef.current = false;
+      setSimFeedback({
+        kind: 'error',
+        message:
+          'Could not persist the simulation request locally (browser storage is unavailable or full). The request was not submitted to prevent an unrecoverable duplicate delivery.',
+      });
+      return;
+    }
     setSimulating(true);
     setSimFeedback(null);
     try {
-      const res = await triggerSimulateBall(targetMatchId, token);
+      const res = await triggerSimulateBall(targetMatchId, token, record.requestId);
+      clearPendingSimulation(targetMatchId, record.requestId);
       if (
         !isMountedRef.current ||
         activeMatchIdRef.current !== targetMatchId ||
@@ -244,32 +475,162 @@ export function LiveMatchCentrePage({
       ) {
         return;
       }
-      onMatchUpdated(res.match);
-      setSimFeedback({
-        kind: 'ok',
-        message: `Delivered seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}).`,
-      });
-    } catch (err) {
-      if (
-        !isMountedRef.current ||
-        activeMatchIdRef.current !== targetMatchId ||
-        simRequestIdRef.current !== reqId
-      ) {
-        return;
-      }
-      if (isDefiniteRejection(err)) {
-        setSimFeedback({ kind: 'error', message: err.message });
+      const remaining = readPendingSimulations(targetMatchId);
+      setSimPendingList(remaining);
+      emitMatchSnapshot(res.match, startRollbackEpoch);
+      if (remaining.length > 0) {
+        setSimFeedback({
+          kind: 'warning',
+          message: `Delivered seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}), but ${remaining.length} other simulation request${remaining.length === 1 ? '' : 's'} remain unconfirmed.`,
+        });
       } else {
-        setSimAmbiguous({ preSubmitSeq, preSubmitCycle });
+        setSimFeedback({
+          kind: 'ok',
+          message: res.replayed
+            ? `Confirmed delivery seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}).`
+            : `Delivered seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}).`,
+        });
+      }
+    } catch (err) {
+      if (isDefiniteRejection(err)) {
+        clearPendingSimulation(targetMatchId, record.requestId);
+        if (
+          !isMountedRef.current ||
+          activeMatchIdRef.current !== targetMatchId ||
+          simRequestIdRef.current !== reqId
+        ) {
+          return;
+        }
+        const remaining = readPendingSimulations(targetMatchId);
+        setSimPendingList(remaining);
+        if (remaining.length > 0) {
+          setSimFeedback({
+            kind: 'warning',
+            message: buildPendingWarningMessage(remaining),
+          });
+        } else {
+          setSimFeedback({ kind: 'error', message: err.message });
+        }
+      } else {
+        if (
+          !isMountedRef.current ||
+          activeMatchIdRef.current !== targetMatchId ||
+          simRequestIdRef.current !== reqId
+        ) {
+          return;
+        }
+        const current = readPendingSimulations(targetMatchId);
+        reconciledOnLoadKeyRef.current = `${targetMatchId}:${record.requestId}`;
+        setSimPendingList(current);
         setSimFeedback({
           kind: 'warning',
           message:
-            'Simulation response was lost; the server may have committed the delivery. Checking authoritative match state…',
+            err instanceof ApiError && err.status === 409
+              ? `Simulation request (${record.requestId.slice(0, 8)}…) could not be confirmed (${err.message}). Checking authoritative request status…`
+              : 'Simulation response was lost; the server may have committed the delivery. Checking authoritative match state…',
         });
-        await reconcileAuthoritativeMatch(targetMatchId, preSubmitCycle, preSubmitSeq, reqId);
+        await reconcilePendingSimulation(record, reqId);
       }
     } finally {
       if (isMountedRef.current && simRequestIdRef.current === reqId) {
+        simulatingRef.current = false;
+        setSimulating(false);
+      }
+    }
+  }
+
+  async function handleRetryPendingSimulation() {
+    if (!token || !activePending || activePending.matchId !== matchId) return;
+    const record = activePending;
+    const reqId = ++simRequestIdRef.current;
+    const startRollbackEpoch = rollbackEpochRef.current;
+    abortActiveReconciliation(true);
+    simulatingRef.current = true;
+    setSimulating(true);
+    setSimFeedback({
+      kind: 'warning',
+      message: `Retrying pending simulation request (${record.requestId.slice(0, 8)}…) idempotently…`,
+    });
+    try {
+      const res = await triggerSimulateBall(record.matchId, token, record.requestId);
+      clearPendingSimulation(record.matchId, record.requestId);
+      if (
+        !isMountedRef.current ||
+        activeMatchIdRef.current !== record.matchId ||
+        simRequestIdRef.current !== reqId
+      ) {
+        return;
+      }
+      const remaining = readPendingSimulations(record.matchId);
+      setSimPendingList(remaining);
+      emitMatchSnapshot(res.match, startRollbackEpoch);
+      if (remaining.length > 0) {
+        setSimFeedback({
+          kind: 'warning',
+          message: `Confirmed delivery seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}), but ${remaining.length} other simulation request${remaining.length === 1 ? '' : 's'} remain unconfirmed.`,
+        });
+      } else {
+        setSimFeedback({
+          kind: 'ok',
+          message: res.replayed
+            ? `Confirmed previously committed delivery seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}).`
+            : `Delivered seq #${res.ball.seq} (${res.ball.over}.${res.ball.ballInOver}).`,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 400 || err.status === 404)) {
+        clearPendingSimulation(record.matchId, record.requestId);
+        if (
+          !isMountedRef.current ||
+          activeMatchIdRef.current !== record.matchId ||
+          simRequestIdRef.current !== reqId
+        ) {
+          return;
+        }
+        const remaining = readPendingSimulations(record.matchId);
+        setSimPendingList(remaining);
+        if (remaining.length > 0) {
+          setSimFeedback({
+            kind: 'warning',
+            message: buildPendingWarningMessage(remaining),
+          });
+        } else {
+          setSimFeedback({ kind: 'error', message: err.message });
+        }
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        if (
+          !isMountedRef.current ||
+          activeMatchIdRef.current !== record.matchId ||
+          simRequestIdRef.current !== reqId
+        ) {
+          return;
+        }
+        setSimFeedback({
+          kind: 'warning',
+          message: `Pending request (${record.requestId.slice(0, 8)}…) could not be confirmed yet: ${err.message}. Uncertainty remains active until its outcome is confirmed.`,
+        });
+        return;
+      }
+      if (
+        !isMountedRef.current ||
+        activeMatchIdRef.current !== record.matchId ||
+        simRequestIdRef.current !== reqId
+      ) {
+        return;
+      }
+      setSimFeedback({
+        kind: 'warning',
+        message:
+          err instanceof ApiError && err.status === 409
+            ? `Pending request (${record.requestId.slice(0, 8)}…) could not be confirmed (${err.message}). Checking authoritative request status…`
+            : `Pending request (${record.requestId.slice(0, 8)}…) could not be confirmed yet. Checking authoritative request status…`,
+      });
+      await reconcilePendingSimulation(record, reqId);
+    } finally {
+      if (isMountedRef.current && simRequestIdRef.current === reqId) {
+        simulatingRef.current = false;
         setSimulating(false);
       }
     }
@@ -310,7 +671,6 @@ export function LiveMatchCentrePage({
   const bowlerStat = match.bowlerStats.find((b) => b.name === match.bowler);
   const pendingSlots = Math.max(0, 6 - match.legalBallsInOver);
   const connBadge = getConnectionBadge(connectionStatus, match.seq);
-  const isAdmin = user?.role === 'admin' && Boolean(token);
 
   return (
     <div className="flex flex-col gap-5 md:gap-6">
@@ -336,7 +696,7 @@ export function LiveMatchCentrePage({
             <Button
               variant="with-icon"
               icon="play_arrow"
-              disabled={simulating || simReconciling || simAmbiguous !== null}
+              disabled={simulating || simReconciling || activePending !== null}
               onClick={() => void handleSimulate()}
               className="py-2 px-4"
             >
@@ -363,7 +723,7 @@ export function LiveMatchCentrePage({
         </div>
       ) : null}
 
-      {simFeedback ? (
+      {isAdmin && simFeedback ? (
         <div
           role={simFeedback.kind === 'error' || simFeedback.kind === 'warning' ? 'alert' : 'status'}
           className={`rounded-md px-4 py-2.5 font-body text-body-md border flex flex-wrap items-center justify-between gap-3 ${
@@ -375,18 +735,23 @@ export function LiveMatchCentrePage({
           }`}
         >
           <span>{simFeedback.message}</span>
-          {simFeedback.kind === 'warning' && simAmbiguous ? (
+          {simFeedback.kind === 'warning' && activePending ? (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isAdmin ? (
+                <Button
+                  variant="secondary"
+                  disabled={simulating || simReconciling}
+                  onClick={() => void handleRetryPendingSimulation()}
+                  className="py-1 px-3 text-label-sm"
+                >
+                  Retry Pending Request
+                </Button>
+              ) : null}
               <Button
                 variant="secondary"
-                disabled={simReconciling}
+                disabled={simulating || simReconciling}
                 onClick={() =>
-                  void reconcileAuthoritativeMatch(
-                    match.id,
-                    simAmbiguous.preSubmitCycle,
-                    simAmbiguous.preSubmitSeq,
-                    simRequestIdRef.current
-                  )
+                  void reconcilePendingSimulation(activePending, simRequestIdRef.current)
                 }
                 className="py-1 px-3 text-label-sm"
               >

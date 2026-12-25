@@ -4,6 +4,7 @@ import type {
   MatchesResponse,
   PublicUser,
   SimulateResponse,
+  SimulationStatusResponse,
 } from '../types/api';
 
 export class ApiError extends Error {
@@ -21,12 +22,13 @@ export class ApiError extends Error {
 interface RequestOptions {
   method?: 'GET' | 'POST';
   body?: unknown;
+  headers?: Record<string, string>;
   token?: string | null;
   signal?: AbortSignal;
 }
 
 async function requestJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
@@ -98,10 +100,33 @@ export function fetchMatchBalls(
   return requestJson<BallsResponse>(`/api/matches/${safeId}/balls?since=${safeSince}`, { signal });
 }
 
-export function triggerSimulateBall(matchId: string, token: string): Promise<SimulateResponse> {
+export function triggerSimulateBall(
+  matchId: string,
+  token: string,
+  requestId?: string
+): Promise<SimulateResponse> {
   const safeId = encodeURIComponent(matchId);
   return requestJson<SimulateResponse>(`/api/matches/${safeId}/simulate`, {
     method: 'POST',
     token,
+    headers: requestId ? { 'Idempotency-Key': requestId } : undefined,
+    body: requestId ? { requestId } : undefined,
   });
+}
+
+export function fetchSimulationRequestStatus(
+  matchId: string,
+  requestId: string,
+  token: string,
+  signal?: AbortSignal
+): Promise<SimulationStatusResponse> {
+  const safeId = encodeURIComponent(matchId);
+  const safeRequestId = encodeURIComponent(requestId);
+  return requestJson<SimulationStatusResponse>(
+    `/api/matches/${safeId}/simulate/${safeRequestId}`,
+    {
+      token,
+      signal,
+    }
+  );
 }

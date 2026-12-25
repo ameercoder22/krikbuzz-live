@@ -1,9 +1,13 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
+  applyMatchSnapshot,
   applyWsMessage,
+  compareMatchSnapshots,
   createInitialMatchStreamState,
   getReconnectSince,
+  mergeCachedMatchSnapshot,
+  selectNewerMatchSnapshot,
 } from '../lib/matchStream';
 import { useMatchSocket, type WebSocketLike } from '../hooks/useMatchSocket';
 import type { SerializedBall, SerializedMatch } from '../types/api';
@@ -228,6 +232,243 @@ describe('matchStream reducer', () => {
     expect(state.scoreSeq).toBe(15);
     expect(state.match?.seq).toBe(15);
     expect(state.match?.innings1.runs).toBe(25);
+  });
+
+  it('ignores delayed older-cycle resync without overwriting scoreboard or wiping active-cycle balls', () => {
+    let state = createInitialMatchStreamState(
+      makeMatch({
+        cycle: 3,
+        seq: 40,
+        oldestRetainedSeq: 35,
+        innings1: { runs: 55, wickets: 2, legalBalls: 20, oversDisplay: '3.2', runRate: 16.5 },
+      })
+    );
+    state = applyWsMessage(state, makeBall({ seq: 39, cycle: 3 }));
+    state = applyWsMessage(state, makeBall({ seq: 40, cycle: 3 }));
+
+    const next = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 30,
+      reason: 'pruned',
+      match: makeMatch({
+        cycle: 2,
+        seq: 30,
+        oldestRetainedSeq: 1,
+        innings1: { runs: 10, wickets: 0, legalBalls: 6, oversDisplay: '1.0', runRate: 10 },
+      }),
+    });
+
+    expect(next).toBe(state);
+    expect(next.match?.cycle).toBe(3);
+    expect(next.match?.seq).toBe(40);
+    expect(next.match?.innings1.runs).toBe(55);
+    expect(next.balls.map((b) => b.seq)).toEqual([39, 40]);
+  });
+
+  it('does not overwrite a newer scoreboard on delayed older-sequence resync while preserving history recovery', () => {
+    let state = createInitialMatchStreamState(
+      makeMatch({
+        cycle: 2,
+        seq: 15,
+        oldestRetainedSeq: 1,
+        innings1: { runs: 32, wickets: 1, legalBalls: 15, oversDisplay: '2.3', runRate: 12.8 },
+      })
+    );
+    state = applyWsMessage(state, makeBall({ seq: 15, cycle: 2 }));
+
+    const next = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 10,
+      reason: 'gap',
+      match: makeMatch({
+        cycle: 2,
+        seq: 10,
+        oldestRetainedSeq: 5,
+        innings1: { runs: 14, wickets: 0, legalBalls: 10, oversDisplay: '1.4', runRate: 8.4 },
+      }),
+    });
+
+    expect(next.match?.seq).toBe(15);
+    expect(next.scoreSeq).toBe(15);
+    expect(next.match?.innings1.runs).toBe(32);
+    expect(next.hasResynced).toBe(true);
+    expect(next.historyStatus).toBe('incomplete');
+    expect(next.historyGapFromSeq).toBe(5);
+    expect(next.historyGapToSeq).toBe(15);
+    expect(next.lastBallSeq).toBe(4);
+  });
+
+  it('preserves intentional seq=0 reset and explicit server ahead rollback, but rejects stale seq=0 timestamp', () => {
+    const newer = makeMatch({
+      cycle: 2,
+      seq: 25,
+      updatedAt: '2026-12-22T09:00:00.000Z',
+    });
+    let state = createInitialMatchStreamState(newer);
+    state = applyWsMessage(state, makeBall({ seq: 25, cycle: 2 }));
+
+    // Stale seq=0 resync with strictly older timestamp is rejected
+    const staleReset = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 0,
+      match: makeMatch({
+        cycle: 1,
+        seq: 0,
+        oldestRetainedSeq: 1,
+        updatedAt: '2026-12-22T08:00:00.000Z',
+      }),
+    });
+    expect(staleReset).toBe(state);
+
+    // Valid intentional reset to seq=0 with newer timestamp is accepted
+    const validReset = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 0,
+      match: makeMatch({
+        cycle: 1,
+        seq: 0,
+        oldestRetainedSeq: 1,
+        updatedAt: '2026-12-22T09:05:00.000Z',
+      }),
+    });
+    expect(validReset.match?.seq).toBe(0);
+    expect(validReset.match?.cycle).toBe(1);
+    expect(validReset.balls).toEqual([]);
+    expect(validReset.historyStatus).toBe('complete');
+
+    // Explicit server rollback (reason: 'ahead') is accepted even with older cycle/seq
+    const aheadRollback = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 12,
+      reason: 'ahead',
+      match: makeMatch({
+        cycle: 1,
+        seq: 12,
+        oldestRetainedSeq: 1,
+        updatedAt: '2026-12-22T09:01:00.000Z',
+      }),
+    });
+    expect(aheadRollback.match?.seq).toBe(12);
+    expect(aheadRollback.match?.cycle).toBe(1);
+    expect(aheadRollback.activeCycle).toBe(1);
+  });
+
+  it('applies unified timestamp ordering for equal cycle & seq across score, live, resync, and external snapshots', () => {
+    const base = makeMatch({
+      cycle: 2,
+      seq: 10,
+      updatedAt: '2026-12-22T08:10:00.000Z',
+      innings1: { runs: 20, wickets: 1, legalBalls: 10, oversDisplay: '1.4', runRate: 12 },
+    });
+    const olderTs = makeMatch({
+      ...base,
+      updatedAt: '2026-12-22T08:09:00.000Z',
+      innings1: { runs: 15, wickets: 0, legalBalls: 10, oversDisplay: '1.4', runRate: 9 },
+    });
+    const equalTs = makeMatch({
+      ...base,
+      updatedAt: '2026-12-22T08:10:00.000Z',
+      innings1: { runs: 21, wickets: 1, legalBalls: 10, oversDisplay: '1.4', runRate: 12.6 },
+    });
+    const absentTs = makeMatch({
+      ...base,
+      updatedAt: '',
+      innings1: { runs: 22, wickets: 1, legalBalls: 10, oversDisplay: '1.4', runRate: 13.2 },
+    });
+    const newerTs = makeMatch({
+      ...base,
+      updatedAt: '2026-12-22T08:11:00.000Z',
+      innings1: { runs: 24, wickets: 1, legalBalls: 10, oversDisplay: '1.4', runRate: 14.4 },
+    });
+
+    expect(compareMatchSnapshots(olderTs, base)).toBe(-1);
+    expect(compareMatchSnapshots(equalTs, base)).toBe(0);
+    expect(compareMatchSnapshots(absentTs, base)).toBe(0);
+    expect(compareMatchSnapshots(newerTs, base)).toBe(1);
+    expect(selectNewerMatchSnapshot(base, olderTs)).toBe(base);
+    expect(selectNewerMatchSnapshot(base, equalTs)).toBe(equalTs);
+    expect(selectNewerMatchSnapshot(base, absentTs)).toBe(absentTs);
+    expect(selectNewerMatchSnapshot(base, newerTs)).toBe(newerTs);
+
+    const state = createInitialMatchStreamState(base);
+
+    // Reject stale timestamp across score, live, resync, and applyMatchSnapshot
+    expect(
+      applyWsMessage(state, { type: 'score', matchId: 'demo', seq: 10, match: olderTs }).match
+    ).toBe(base);
+    expect(
+      applyWsMessage(state, { type: 'live', matchId: 'demo', seq: 10, match: olderTs }).match
+    ).toBe(base);
+    expect(
+      applyWsMessage(state, { type: 'resync', matchId: 'demo', seq: 10, match: olderTs }).match
+    ).toBe(base);
+    expect(applyMatchSnapshot(state, olderTs).match).toBe(base);
+
+    // Accept equal, absent, and newer timestamps
+    expect(
+      applyWsMessage(state, { type: 'score', matchId: 'demo', seq: 10, match: equalTs }).match
+    ).toBe(equalTs);
+    expect(
+      applyWsMessage(state, { type: 'live', matchId: 'demo', seq: 10, match: absentTs }).match
+    ).toBe(absentTs);
+    expect(
+      applyWsMessage(state, { type: 'resync', matchId: 'demo', seq: 10, match: newerTs }).match
+    ).toBe(newerTs);
+    expect(applyMatchSnapshot(state, newerTs).match).toBe(newerTs);
+    expect(applyMatchSnapshot(state, equalTs).match).toBe(equalTs);
+    expect(applyMatchSnapshot(state, absentTs).match).toBe(absentTs);
+  });
+
+  it('clears balls, seenSeqs, cursor, and recovery gap on intentional reset in applyMatchSnapshot and accepts next cycle delivery', () => {
+    const oldMatch = makeMatch({
+      cycle: 2,
+      seq: 15,
+      oldestRetainedSeq: 1,
+      updatedAt: '2026-12-22T09:00:00.000Z',
+    });
+    let state = createInitialMatchStreamState(oldMatch);
+    state = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 15,
+      match: oldMatch,
+    });
+    state = applyWsMessage(state, makeBall({ seq: 14, cycle: 2 }));
+    state = applyWsMessage(state, makeBall({ seq: 15, cycle: 2 }));
+    expect(state.balls.map((b) => b.seq)).toEqual([14, 15]);
+    expect(state.historyStatus).toBe('incomplete');
+    expect(state.historyGapFromSeq).toBe(1);
+    const prevResyncCount = state.resyncCount;
+
+    const resetMatch = makeMatch({
+      cycle: 1,
+      seq: 0,
+      oldestRetainedSeq: 1,
+      updatedAt: '2026-12-22T09:05:00.000Z',
+    });
+    const afterReset = applyMatchSnapshot(state, resetMatch);
+    expect(afterReset.match).toBe(resetMatch);
+    expect(afterReset.balls).toEqual([]);
+    expect(afterReset.seenSeqs.size).toBe(0);
+    expect(afterReset.lastBallSeq).toBe(0);
+    expect(afterReset.activeCycle).toBe(1);
+    expect(afterReset.rollbackEpoch).toBe(1);
+    expect(afterReset.resyncCount).toBe(prevResyncCount + 1);
+    expect(afterReset.historyStatus).toBe('complete');
+    expect(afterReset.historyGapFromSeq).toBeNull();
+    expect(afterReset.historyGapToSeq).toBeNull();
+    expect(afterReset.historyTruncatedBeforeSeq).toBeNull();
+
+    // New delivery seq 1 in the reset cycle must be accepted immediately
+    const afterNewBall = applyWsMessage(afterReset, makeBall({ seq: 1, cycle: 1 }));
+    expect(afterNewBall.balls.map((b) => b.seq)).toEqual([1]);
+    expect(afterNewBall.lastBallSeq).toBe(1);
+    expect(afterNewBall.activeCycle).toBe(1);
   });
 });
 
@@ -603,5 +844,173 @@ describe('useMatchSocket reconnect & replay', () => {
     expect(result.current.stream.historyStatus).toBe('truncated');
     expect(result.current.stream.historyTruncatedBeforeSeq).toBe(16);
     expect(result.current.stream.lastBallSeq).toBe(15);
+  });
+
+  it('ignores delayed history-recovery response after an intentional reset via applyExternalSnapshot', async () => {
+    vi.useRealTimers();
+    const sockets: FakeWebSocket[] = [];
+    let resolveBalls!: (res: { balls: SerializedBall[] }) => void;
+    const fetchBalls = vi.fn(
+      () =>
+        new Promise<{ balls: SerializedBall[] }>((resolve) => {
+          resolveBalls = resolve;
+        })
+    );
+
+    const oldMatch = makeMatch({
+      cycle: 2,
+      seq: 10,
+      oldestRetainedSeq: 1,
+      updatedAt: '2026-12-22T09:00:00.000Z',
+    });
+
+    const { result } = renderHook(() =>
+      useMatchSocket({
+        matchId: 'demo',
+        initialMatch: oldMatch,
+        wsFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+        buildUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`,
+        fetchBalls,
+      })
+    );
+
+    act(() => {
+      sockets[0].emitOpen();
+      sockets[0].emitMessage({
+        type: 'resync',
+        matchId: 'demo',
+        seq: 10,
+        match: oldMatch,
+      });
+      sockets[0].emitMessage({
+        type: 'live',
+        matchId: 'demo',
+        seq: 10,
+        match: oldMatch,
+      });
+    });
+
+    expect(fetchBalls).toHaveBeenCalledTimes(1);
+
+    // Apply intentional reset BEFORE the old cycle-2 recovery request settles
+    const resetMatch = makeMatch({
+      cycle: 1,
+      seq: 0,
+      oldestRetainedSeq: 1,
+      updatedAt: '2026-12-22T09:05:00.000Z',
+    });
+    act(() => {
+      result.current.applyExternalSnapshot(resetMatch);
+    });
+
+    // Now resolve the stale cycle-2 recovery response
+    await act(async () => {
+      resolveBalls({
+        balls: Array.from({ length: 10 }, (_, i) =>
+          makeBall({ seq: i + 1, cycle: 2, ballInOver: i + 1 })
+        ),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.stream.balls).toEqual([]);
+    expect(result.current.stream.lastBallSeq).toBe(0);
+    expect(result.current.stream.activeCycle).toBe(1);
+    expect(result.current.stream.rollbackEpoch).toBe(1);
+    expect(result.current.stream.historyStatus).toBe('complete');
+
+    // Next delivery in the reset cycle is accepted cleanly
+    act(() => {
+      sockets[0].emitMessage(makeBall({ seq: 1, cycle: 1 }));
+    });
+    expect(result.current.stream.balls.map((b) => b.seq)).toEqual([1]);
+    expect(result.current.stream.lastBallSeq).toBe(1);
+  });
+
+  it('guards applyMatchSnapshot with expectedRollbackEpoch and keepExistingOnEqual', () => {
+    const preReset = makeMatch({
+      cycle: 2,
+      seq: 25,
+      updatedAt: '2026-12-22T09:00:00.000Z',
+      innings1: { runs: 42, wickets: 2, legalBalls: 25, oversDisplay: '4.1', runRate: 10.08 },
+    });
+    const resetSnap = makeMatch({
+      cycle: 1,
+      seq: 0,
+      oldestRetainedSeq: 1,
+      updatedAt: '2026-12-22T09:05:00.000Z',
+      innings1: { runs: 0, wickets: 0, legalBalls: 0, oversDisplay: '0.0', runRate: 0 },
+    });
+    const postReset = makeMatch({
+      cycle: 1,
+      seq: 2,
+      oldestRetainedSeq: 1,
+      updatedAt: '2026-12-22T09:06:00.000Z',
+      innings1: { runs: 6, wickets: 0, legalBalls: 2, oversDisplay: '0.2', runRate: 18 },
+    });
+
+    const initial = createInitialMatchStreamState(preReset);
+    const afterReset = applyMatchSnapshot(initial, resetSnap, {
+      expectedRollbackEpoch: initial.rollbackEpoch,
+    });
+    expect(afterReset.rollbackEpoch).toBe(1);
+    expect(afterReset.match).toBe(resetSnap);
+
+    // Stale pre-reset completion carrying a higher pre-reset cycle/seq MUST be rejected
+    const staleAttempt = applyMatchSnapshot(afterReset, preReset, {
+      expectedRollbackEpoch: initial.rollbackEpoch,
+    });
+    expect(staleAttempt).toBe(afterReset);
+    expect(staleAttempt.match).toBe(resetSnap);
+
+    // Genuinely post-reset completion at the current rollbackEpoch IS accepted
+    const acceptedPostReset = applyMatchSnapshot(afterReset, postReset, {
+      expectedRollbackEpoch: afterReset.rollbackEpoch,
+    });
+    expect(acceptedPostReset.match).toBe(postReset);
+
+    // keepExistingOnEqual preserves existing snapshot on equal-version tie, while accepting strictly newer
+    const equalDiffContent = makeMatch({
+      ...postReset,
+      innings1: { runs: 99, wickets: 5, legalBalls: 2, oversDisplay: '0.2', runRate: 297 },
+    });
+    expect(
+      applyMatchSnapshot(acceptedPostReset, equalDiffContent, {
+        expectedRollbackEpoch: acceptedPostReset.rollbackEpoch,
+        keepExistingOnEqual: true,
+      })
+    ).toBe(acceptedPostReset);
+
+    const strictlyNewer = makeMatch({
+      ...postReset,
+      seq: 3,
+      updatedAt: '2026-12-22T09:07:00.000Z',
+      innings1: { runs: 10, wickets: 0, legalBalls: 3, oversDisplay: '0.3', runRate: 20 },
+    });
+    expect(
+      applyMatchSnapshot(acceptedPostReset, strictlyNewer, {
+        expectedRollbackEpoch: acceptedPostReset.rollbackEpoch,
+        keepExistingOnEqual: true,
+      }).match
+    ).toBe(strictlyNewer);
+
+    // mergeCachedMatchSnapshot also honors reset generations
+    expect(
+      mergeCachedMatchSnapshot(resetSnap, preReset, {
+        currentResetGeneration: 1,
+        expectedResetGeneration: 0,
+      })
+    ).toBe(resetSnap);
+    expect(
+      mergeCachedMatchSnapshot(resetSnap, postReset, {
+        currentResetGeneration: 1,
+        expectedResetGeneration: 1,
+      })
+    ).toBe(postReset);
   });
 });

@@ -2,6 +2,10 @@ import bcrypt from 'bcryptjs';
 import { env } from '../config/env.js';
 import { User } from '../models/User.js';
 import { Match } from '../models/Match.js';
+import {
+  SimulationRequest,
+  ensureDurableSimulationRequestIndexes,
+} from '../models/SimulationRequest.js';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -124,5 +128,7 @@ export async function seedInitialData(adminOptions?: SeedAdminOptions): Promise<
       throw err;
     }
   }
+  await ensureDurableSimulationRequestIndexes();
+  await SimulationRequest.createIndexes();
   await seedDemoMatch();
 }

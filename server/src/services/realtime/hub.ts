@@ -11,6 +11,8 @@ const HEARTBEAT_INTERVAL_MS = 25_000;
 const MAX_RESYNC_RETRIES = 3;
 const MAX_HANDOFF_OVERFLOW_RETRIES = 2;
 
+export type ResyncReason = 'pruned' | 'ahead' | 'gap' | 'overflow';
+
 export type ServerWsMessage =
   | {
       type: 'ball';
@@ -36,6 +38,7 @@ export type ServerWsMessage =
       matchId: string;
       seq: number;
       match: ReturnType<typeof serializeMatch>;
+      reason?: ResyncReason;
     }
   | {
       type: 'score';
@@ -119,6 +122,157 @@ export function serializeBall(b: IBall) {
     commentary: b.commentary,
     timestamp: b.timestamp instanceof Date ? b.timestamp.toISOString() : String(b.timestamp),
   };
+}
+
+class ReplayAbortedError extends Error {
+  readonly reason: 'timeout' | 'closed';
+
+  constructor(reason: 'timeout' | 'closed') {
+    super(reason === 'timeout' ? 'Replay timeout' : 'WebSocket closed during replay');
+    this.name = 'ReplayAbortedError';
+    this.reason = reason;
+  }
+}
+
+interface ReplayGuard {
+  check(): void;
+  isAborted(): boolean;
+  getAbortReason(): 'timeout' | 'closed' | null;
+  onAbort(cb: (reason: 'timeout' | 'closed') => void): () => void;
+  race<T>(operation: PromiseLike<T>): Promise<T>;
+  cleanup(): void;
+}
+
+function createReplayGuard(ws: WebSocket, timeoutMs: number): ReplayGuard {
+  const deadline = Date.now() + timeoutMs;
+  let abortReason: 'timeout' | 'closed' | null = null;
+  let cleanedUp = false;
+  const listeners = new Set<(reason: 'timeout' | 'closed') => void>();
+
+  const triggerAbort = (reason: 'timeout' | 'closed') => {
+    if (abortReason !== null || cleanedUp) return;
+    abortReason = reason;
+    clearTimeout(timer);
+    ws.off('close', onClose);
+    const snapshot = [...listeners];
+    listeners.clear();
+    for (const cb of snapshot) {
+      cb(reason);
+    }
+  };
+
+  const onClose = () => {
+    triggerAbort('closed');
+  };
+
+  const timer = setTimeout(() => {
+    triggerAbort('timeout');
+  }, Math.max(0, timeoutMs));
+  timer.unref?.();
+
+  ws.once('close', onClose);
+
+  const getAbortReason = (): 'timeout' | 'closed' | null => {
+    if (abortReason !== null) return abortReason;
+    if (ws.readyState !== WebSocket.OPEN) {
+      triggerAbort('closed');
+      return abortReason;
+    }
+    if (Date.now() > deadline) {
+      triggerAbort('timeout');
+      return abortReason;
+    }
+    return null;
+  };
+
+  const onAbort = (cb: (reason: 'timeout' | 'closed') => void): (() => void) => {
+    const existing = getAbortReason();
+    if (existing !== null) {
+      cb(existing);
+      return () => {};
+    }
+    if (cleanedUp) {
+      return () => {};
+    }
+    listeners.add(cb);
+    return () => {
+      listeners.delete(cb);
+    };
+  };
+
+  return {
+    check() {
+      const reason = getAbortReason();
+      if (reason !== null) {
+        throw new ReplayAbortedError(reason);
+      }
+    },
+    isAborted() {
+      return getAbortReason() !== null;
+    },
+    getAbortReason,
+    onAbort,
+    race<T>(operation: PromiseLike<T>): Promise<T> {
+      const existing = getAbortReason();
+      if (existing !== null) {
+        Promise.resolve(operation).catch(() => {});
+        return Promise.reject(new ReplayAbortedError(existing));
+      }
+
+      return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const unsubscribe = onAbort((reason) => {
+          if (settled) return;
+          settled = true;
+          reject(new ReplayAbortedError(reason));
+        });
+
+        Promise.resolve(operation).then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            unsubscribe();
+            const reason = getAbortReason();
+            if (reason !== null) {
+              reject(new ReplayAbortedError(reason));
+              return;
+            }
+            resolve(value);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            unsubscribe();
+            const reason = getAbortReason();
+            if (reason !== null) {
+              reject(new ReplayAbortedError(reason));
+              return;
+            }
+            reject(err);
+          }
+        );
+      });
+    },
+    cleanup() {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      clearTimeout(timer);
+      ws.off('close', onClose);
+      listeners.clear();
+    },
+  };
+}
+
+function parseTimestampMs(ts: Date | string | null | undefined): number | null {
+  if (ts instanceof Date) {
+    const ms = ts.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof ts !== 'string' || ts.trim().length === 0) {
+    return null;
+  }
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 interface ClientState {
@@ -260,7 +414,20 @@ export class MatchHub {
         client.ws.terminate();
       }
     }
-    this.rooms.delete(matchId);
+    if (this.rooms.get(matchId) === room) {
+      this.rooms.delete(matchId);
+    }
+  }
+
+  private removeClientFromRoom(
+    matchId: string,
+    room: Set<ClientState>,
+    client: ClientState
+  ): void {
+    room.delete(client);
+    if (room.size === 0 && this.rooms.get(matchId) === room) {
+      this.rooms.delete(matchId);
+    }
   }
 
   getConnectedCount(matchId: string): number {
@@ -371,36 +538,36 @@ export class MatchHub {
       room = new Set();
       this.rooms.set(matchId, room);
     }
-    room.add(client);
+    const ownedRoom = room;
+    ownedRoom.add(client);
+
+    const removeClientFromRoom = () => {
+      this.removeClientFromRoom(matchId, ownedRoom, client);
+    };
 
     ws.on('pong', () => {
       client.isAlive = true;
     });
 
-    ws.on('close', () => {
-      room?.delete(client);
-      if (room && room.size === 0) {
-        this.rooms.delete(matchId);
-      }
-    });
+    ws.on('close', removeClientFromRoom);
+
+    const guard = createReplayGuard(ws, this.replayTimeoutMs);
 
     try {
+      guard.check();
       if (this.beforeReplayQuery) {
-        await this.beforeReplayQuery();
+        await guard.race(this.beforeReplayQuery());
       }
+      guard.check();
 
-      const match = await Match.findById(matchId).lean<IMatch>();
+      const match = await guard.race(Match.findById(matchId).lean<IMatch>());
+      guard.check();
       if (!match) {
         ws.close(1008, 'Match not found');
-        room.delete(client);
+        removeClientFromRoom();
         return;
       }
 
-      if (ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-
-      const deadline = Date.now() + this.replayTimeoutMs;
       let cursorSeq = since;
       let targetSeq = match.seq;
       let latestMatchSnapshot: IMatch = match;
@@ -413,27 +580,23 @@ export class MatchHub {
           matchId,
           seq: match.seq,
           match: serializeMatch(match),
+          reason: since > match.seq ? 'ahead' : 'pruned',
         });
         cursorSeq = match.oldestRetainedSeq - 1;
         client.lastSentSeq = cursorSeq;
       }
 
       // Batched replay of retained balls after cursorSeq, checking continuity on every batch
-      while (ws.readyState === WebSocket.OPEN) {
-        if (Date.now() > deadline) {
-          ws.close(1011, 'Replay timeout');
-          room.delete(client);
-          return;
-        }
+      while (!guard.isAborted() && ws.readyState === WebSocket.OPEN) {
+        guard.check();
 
-        const batch = await Ball.find({ matchId, seq: { $gt: cursorSeq } })
-          .sort({ seq: 1 })
-          .limit(this.batchSize)
-          .lean<IBall[]>();
-
-        if (ws.readyState !== WebSocket.OPEN) {
-          return;
-        }
+        const batch = await guard.race(
+          Ball.find({ matchId, seq: { $gt: cursorSeq } })
+            .sort({ seq: 1 })
+            .limit(this.batchSize)
+            .lean<IBall[]>()
+        );
+        guard.check();
 
         // Check continuity across every batch (including after resync)
         let hasGap = false;
@@ -455,16 +618,19 @@ export class MatchHub {
         }
 
         if (hasGap) {
-          const freshMatch = await Match.findById(matchId).lean<IMatch>();
+          guard.check();
+          const freshMatch = await guard.race(Match.findById(matchId).lean<IMatch>());
+          guard.check();
           if (resyncRetries < this.maxResyncRetries) {
             resyncRetries += 1;
-            if (freshMatch && ws.readyState === WebSocket.OPEN) {
+            if (freshMatch && !guard.isAborted() && ws.readyState === WebSocket.OPEN) {
               latestMatchSnapshot = freshMatch;
               this.sendJson(ws, {
                 type: 'resync',
                 matchId,
                 seq: freshMatch.seq,
                 match: serializeMatch(freshMatch),
+                reason: 'gap',
               });
               const nextStartSeq =
                 batch.length > 0
@@ -478,13 +644,14 @@ export class MatchHub {
           } else {
             // Resync retries exhausted while a gap persists: do not send the gapped batch.
             // Send one final resync snapshot, align lastSentSeq, then flush buffer and go LIVE.
-            if (freshMatch && ws.readyState === WebSocket.OPEN) {
+            if (freshMatch && !guard.isAborted() && ws.readyState === WebSocket.OPEN) {
               latestMatchSnapshot = freshMatch;
               this.sendJson(ws, {
                 type: 'resync',
                 matchId,
                 seq: freshMatch.seq,
                 match: serializeMatch(freshMatch),
+                reason: 'gap',
               });
               client.lastSentSeq = freshMatch.seq;
             }
@@ -497,7 +664,11 @@ export class MatchHub {
         }
 
         for (const ball of batch) {
-          if (ws.readyState !== WebSocket.OPEN) return;
+          guard.check();
+          if (ws.readyState !== WebSocket.OPEN) {
+            removeClientFromRoom();
+            return;
+          }
           if (ball.seq <= client.lastSentSeq) continue;
           this.sendJson(ws, serializeBall(ball));
           client.lastSentSeq = ball.seq;
@@ -513,35 +684,71 @@ export class MatchHub {
         }
 
         // Yield between batches so slow healthy links can drain without live buffer cutoff
-        await this.waitForReplayDrain(ws, deadline);
+        await this.waitForReplayDrain(ws, guard);
       }
 
-      if (ws.readyState !== WebSocket.OPEN) {
+      guard.check();
+
+      await this.flushBufferAndGoLive(client, latestMatchSnapshot, guard, removeClientFromRoom);
+    } catch (err) {
+      if (err instanceof ReplayAbortedError) {
+        if (err.reason === 'timeout' && ws.readyState === WebSocket.OPEN) {
+          ws.close(1011, 'Replay timeout');
+        }
+        removeClientFromRoom();
         return;
       }
-
-      await this.flushBufferAndGoLive(client, latestMatchSnapshot);
-    } catch (err) {
       console.error('WS replay error:', err);
       if (ws.readyState === WebSocket.OPEN) {
         ws.close(1011, 'Internal replay error');
       }
-      room.delete(client);
+      removeClientFromRoom();
+    } finally {
+      guard.cleanup();
     }
   }
 
-  private async waitForReplayDrain(ws: WebSocket, deadline: number): Promise<void> {
+  private async waitForReplayDrain(ws: WebSocket, guard: ReplayGuard): Promise<void> {
+    guard.check();
     if (ws.bufferedAmount < this.maxLiveBuffer) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const handle = setImmediate(() => {
+          unsubscribe();
+          const reason = guard.getAbortReason();
+          if (reason !== null) {
+            reject(new ReplayAbortedError(reason));
+          } else {
+            resolve();
+          }
+        });
+        const unsubscribe = guard.onAbort((reason) => {
+          clearImmediate(handle);
+          reject(new ReplayAbortedError(reason));
+        });
+      });
       return;
     }
 
     while (ws.readyState === WebSocket.OPEN && ws.bufferedAmount >= this.maxLiveBuffer) {
-      if (Date.now() > deadline) {
-        throw new Error('Replay drain timeout');
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      guard.check();
+      await new Promise<void>((resolve, reject) => {
+        const handle = setTimeout(() => {
+          unsubscribe();
+          const reason = guard.getAbortReason();
+          if (reason !== null) {
+            reject(new ReplayAbortedError(reason));
+          } else {
+            resolve();
+          }
+        }, 25);
+        handle.unref?.();
+        const unsubscribe = guard.onAbort((reason) => {
+          clearTimeout(handle);
+          reject(new ReplayAbortedError(reason));
+        });
+      });
     }
+    guard.check();
   }
 
   /**
@@ -596,13 +803,9 @@ export class MatchHub {
         }
         this.sendJson(ws, msg);
         hadScoreUpdate = true;
-        if (
-          !latestScoreMatch ||
-          msg.match.cycle > latestScoreMatch.cycle ||
-          (msg.match.cycle === latestScoreMatch.cycle && msg.match.seq >= latestScoreMatch.seq)
-        ) {
-          latestScoreMatch = msg.match;
-        }
+        latestScoreMatch = latestScoreMatch
+          ? this.pickNewerMatch(latestScoreMatch, msg.match)
+          : msg.match;
         continue;
       }
 
@@ -627,8 +830,15 @@ export class MatchHub {
   ): ReturnType<typeof serializeMatch> {
     if (!candidate) return current;
     if (candidate.cycle > current.cycle) return candidate;
-    if (candidate.cycle === current.cycle && candidate.seq >= current.seq) return candidate;
-    return current;
+    if (candidate.cycle < current.cycle) return current;
+    if (candidate.seq > current.seq) return candidate;
+    if (candidate.seq < current.seq) return current;
+    const candidateMs = parseTimestampMs(candidate.updatedAt);
+    const currentMs = parseTimestampMs(current.updatedAt);
+    if (candidateMs !== null && currentMs !== null && candidateMs < currentMs) {
+      return current;
+    }
+    return candidate;
   }
 
   /**
@@ -639,14 +849,16 @@ export class MatchHub {
    */
   private async convergeAndGoLive(
     client: ClientState,
-    initialMatch: ReturnType<typeof serializeMatch>
-  ): Promise<'live' | 'overflow' | 'lagged' | 'closed'> {
+    initialMatch: ReturnType<typeof serializeMatch>,
+    guard: ReplayGuard
+  ): Promise<'live' | 'overflow' | 'lagged' | 'closed' | 'timeout'> {
     const { ws, matchId } = client;
     let finalMatch = initialMatch;
 
     for (let retry = 0; retry <= this.maxHandoffOverflowRetries; retry++) {
-      if (ws.readyState !== WebSocket.OPEN) {
-        return 'closed';
+      const abort = guard.getAbortReason();
+      if (abort !== null) {
+        return abort;
       }
 
       if (client.bufferOverflowed) {
@@ -656,8 +868,9 @@ export class MatchHub {
       if (client.buffer.length > 0) {
         const drain = this.drainBufferSync(client, finalMatch.seq);
         finalMatch = this.pickNewerMatch(finalMatch, drain.latestScoreMatch);
-        if (ws.readyState !== WebSocket.OPEN) {
-          return 'closed';
+        const postDrainAbort = guard.getAbortReason();
+        if (postDrainAbort !== null) {
+          return postDrainAbort;
         }
       }
 
@@ -678,19 +891,130 @@ export class MatchHub {
       }
 
       if (this.beforeFinalSnapshotQuery) {
-        await this.beforeFinalSnapshotQuery();
+        await guard.race(this.beforeFinalSnapshotQuery());
       }
-      const freshDoc = await Match.findById(matchId).lean<IMatch>();
-      if (ws.readyState !== WebSocket.OPEN) {
-        return 'closed';
-      }
-
-      if (client.bufferOverflowed) {
-        return 'overflow';
+      const postHookAbort = guard.getAbortReason();
+      if (postHookAbort !== null) {
+        return postHookAbort;
       }
 
-      if (freshDoc) {
-        finalMatch = this.pickNewerMatch(finalMatch, serializeMatch(freshDoc));
+      // Attach directly to the query thenable (no extra Promise.race microtask hop) so the
+      // buffer drain + live emission + LIVE state flip execute in microtask 1 on settlement,
+      // while aborting immediately on timeout or socket close without waiting for a stalled query.
+      const stepOutcome = await new Promise<'live' | 'overflow' | 'lagged' | 'closed' | 'timeout' | 'continue'>(
+        (resolve, reject) => {
+          let settled = false;
+          let unsubscribe = () => {};
+
+          const settleResolve = (
+            value: 'live' | 'overflow' | 'lagged' | 'closed' | 'timeout' | 'continue'
+          ) => {
+            if (settled) return;
+            settled = true;
+            unsubscribe();
+            resolve(value);
+          };
+
+          const settleReject = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            unsubscribe();
+            reject(err);
+          };
+
+          unsubscribe = guard.onAbort((reason) => {
+            settleResolve(reason);
+          });
+
+          if (settled) {
+            return;
+          }
+
+          let query: PromiseLike<IMatch | null>;
+          try {
+            query = Match.findById(matchId).lean<IMatch>();
+          } catch (err) {
+            settleReject(err);
+            return;
+          }
+
+          query.then(
+            (freshDoc) => {
+              if (settled) return;
+              unsubscribe();
+
+              try {
+                const settleAbort = guard.getAbortReason();
+                if (settleAbort !== null) {
+                  settleResolve(settleAbort);
+                  return;
+                }
+
+                if (client.bufferOverflowed) {
+                  settleResolve('overflow');
+                  return;
+                }
+
+                if (freshDoc) {
+                  finalMatch = this.pickNewerMatch(finalMatch, serializeMatch(freshDoc));
+                }
+
+                if (client.buffer.length > 0) {
+                  const drain = this.drainBufferSync(client, finalMatch.seq);
+                  finalMatch = this.pickNewerMatch(finalMatch, drain.latestScoreMatch);
+                  const postDrainAbort = guard.getAbortReason();
+                  if (postDrainAbort !== null) {
+                    settleResolve(postDrainAbort);
+                    return;
+                  }
+                }
+
+                if (finalMatch.seq >= client.lastSentSeq) {
+                  this.sendJson(ws, {
+                    type: 'live',
+                    matchId,
+                    seq: finalMatch.seq,
+                    match: finalMatch,
+                  });
+                  client.state = 'LIVE';
+                  this.onClientLive?.(matchId);
+                  settleResolve('live');
+                  return;
+                }
+
+                if (retry + 1 === this.maxHandoffOverflowRetries) {
+                  settleResolve('lagged');
+                  return;
+                }
+
+                settleResolve('continue');
+              } catch (err) {
+                settleReject(err);
+              }
+            },
+            (err) => {
+              if (settled) return;
+              unsubscribe();
+
+              try {
+                const settleAbort = guard.getAbortReason();
+                if (settleAbort !== null) {
+                  settleResolve(settleAbort);
+                  return;
+                }
+              } catch (abortErr) {
+                settleReject(abortErr);
+                return;
+              }
+
+              settleReject(err);
+            }
+          );
+        }
+      );
+
+      if (stepOutcome !== 'continue') {
+        return stepOutcome;
       }
     }
 
@@ -699,7 +1023,9 @@ export class MatchHub {
 
   private async flushBufferAndGoLive(
     client: ClientState,
-    latestMatchSnapshot: IMatch
+    latestMatchSnapshot: IMatch,
+    guard: ReplayGuard,
+    removeClientFromRoom: () => void
   ): Promise<void> {
     const { ws, matchId } = client;
     const baseSnapshot = serializeMatch(latestMatchSnapshot);
@@ -712,7 +1038,7 @@ export class MatchHub {
 
       if (!needsFreshSnapshot) {
         const finalMatch = this.pickNewerMatch(baseSnapshot, drain1.latestScoreMatch);
-        if (ws.readyState !== WebSocket.OPEN) return;
+        guard.check();
         this.sendJson(ws, {
           type: 'live',
           matchId,
@@ -724,19 +1050,20 @@ export class MatchHub {
         return;
       }
 
-      if (ws.readyState !== WebSocket.OPEN) return;
+      guard.check();
 
       if (this.beforeFinalSnapshotQuery) {
-        await this.beforeFinalSnapshotQuery();
+        await guard.race(this.beforeFinalSnapshotQuery());
       }
-      const freshMatch = await Match.findById(matchId).lean<IMatch>();
-      if (ws.readyState !== WebSocket.OPEN) return;
+      guard.check();
+      const freshMatch = await guard.race(Match.findById(matchId).lean<IMatch>());
+      guard.check();
 
       // If buffer overflowed during the final snapshot read, do NOT go LIVE with a silent gap;
       // fall through into the bounded resync-handoff loop below.
       if (!client.bufferOverflowed) {
         const freshSerialized = freshMatch ? serializeMatch(freshMatch) : null;
-        if (drain1.hadScoreUpdate && freshSerialized && ws.readyState === WebSocket.OPEN) {
+        if (drain1.hadScoreUpdate && freshSerialized && !guard.isAborted() && ws.readyState === WebSocket.OPEN) {
           this.sendJson(ws, {
             type: 'score',
             matchId,
@@ -750,13 +1077,16 @@ export class MatchHub {
           drain2.latestScoreMatch
         );
 
-        const handoff = await this.convergeAndGoLive(client, candidate);
+        const handoff = await this.convergeAndGoLive(client, candidate, guard);
+        if (handoff === 'timeout') {
+          throw new ReplayAbortedError('timeout');
+        }
         if (handoff === 'closed' || handoff === 'live') return;
         if (handoff === 'lagged') {
           if (ws.readyState === WebSocket.OPEN) {
             ws.close(1013, 'Replay snapshot lagged; reconnect with since');
           }
-          this.rooms.get(matchId)?.delete(client);
+          removeClientFromRoom();
           return;
         }
         // handoff === 'overflow': fall through into bounded overflow loop
@@ -767,16 +1097,17 @@ export class MatchHub {
     // if buffer still overflows or snapshot lags behind sent balls, close with 1013.
     let lagged = false;
     for (let attempt = 0; attempt <= this.maxHandoffOverflowRetries; attempt++) {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      guard.check();
 
       client.buffer = [];
       client.bufferOverflowed = false;
 
       if (this.beforeFinalSnapshotQuery) {
-        await this.beforeFinalSnapshotQuery();
+        await guard.race(this.beforeFinalSnapshotQuery());
       }
-      const freshMatch = await Match.findById(matchId).lean<IMatch>();
-      if (ws.readyState !== WebSocket.OPEN) return;
+      guard.check();
+      const freshMatch = await guard.race(Match.findById(matchId).lean<IMatch>());
+      guard.check();
 
       if (client.bufferOverflowed) {
         continue;
@@ -789,6 +1120,7 @@ export class MatchHub {
           matchId,
           seq: freshSerialized.seq,
           match: freshSerialized,
+          reason: 'overflow',
         });
         client.lastSentSeq = freshSerialized.seq;
       }
@@ -799,7 +1131,10 @@ export class MatchHub {
         drain.latestScoreMatch
       );
 
-      const handoff = await this.convergeAndGoLive(client, candidate);
+      const handoff = await this.convergeAndGoLive(client, candidate, guard);
+      if (handoff === 'timeout') {
+        throw new ReplayAbortedError('timeout');
+      }
       if (handoff === 'closed' || handoff === 'live') return;
       if (handoff === 'overflow') {
         continue;
@@ -819,7 +1154,7 @@ export class MatchHub {
           : 'Replay buffer overflow; reconnect with since'
       );
     }
-    this.rooms.get(matchId)?.delete(client);
+    removeClientFromRoom();
   }
 
   private sendJson(ws: WebSocket, payload: ServerWsMessage): void {

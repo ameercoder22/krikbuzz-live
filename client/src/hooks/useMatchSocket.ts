@@ -9,6 +9,7 @@ import {
   getReconnectSince,
   markHistoryRecovering,
   needsHistoryRecovery,
+  type ApplyMatchSnapshotOptions,
   type MatchStreamState,
 } from '../lib/matchStream';
 import type { BallsResponse, SerializedMatch, ServerWsMessage } from '../types/api';
@@ -54,7 +55,8 @@ export interface UseMatchSocketResult {
   lastError: string | null;
   retryNow: () => void;
   retryHistoryRecovery: () => void;
-  applyExternalSnapshot: (match: SerializedMatch) => void;
+  applyExternalSnapshot: (match: SerializedMatch, options?: ApplyMatchSnapshotOptions) => void;
+  getStreamState: () => MatchStreamState;
 }
 
 export function useMatchSocket({
@@ -98,6 +100,9 @@ export function useMatchSocket({
       setLastError(null);
     } else if (initialMatch) {
       setStream((prev) => {
+        // Seed only when empty so cache synchronization echoes never re-enter
+        // the stream as independent snapshots.
+        if (prev.match !== null) return prev;
         const next = applyMatchSnapshot(prev, initialMatch);
         if (next === prev) return prev;
         streamRef.current = next;
@@ -106,14 +111,19 @@ export function useMatchSocket({
     }
   }, [matchId, initialMatch]);
 
-  const applyExternalSnapshot = useCallback((match: SerializedMatch) => {
-    setStream((prev) => {
-      const next = applyMatchSnapshot(prev, match);
-      if (next === prev) return prev;
-      streamRef.current = next;
-      return next;
-    });
-  }, []);
+  const applyExternalSnapshot = useCallback(
+    (match: SerializedMatch, options?: ApplyMatchSnapshotOptions) => {
+      setStream((prev) => {
+        const next = applyMatchSnapshot(prev, match, options);
+        if (next === prev) return prev;
+        streamRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
+  const getStreamState = useCallback(() => streamRef.current, []);
 
   const retryNow = useCallback(() => {
     setReconnectAttempt(0);
@@ -136,6 +146,7 @@ export function useMatchSocket({
     }
 
     const expectedResyncCount = current.resyncCount;
+    const expectedRollbackEpoch = current.rollbackEpoch;
     const since = getReconnectSince(current);
     const controller = new AbortController();
     let cancelled = false;
@@ -153,7 +164,12 @@ export function useMatchSocket({
           return;
         }
         setStream((prev) => {
-          if (prev.resyncCount !== expectedResyncCount) return prev;
+          if (
+            prev.resyncCount !== expectedResyncCount ||
+            prev.rollbackEpoch !== expectedRollbackEpoch
+          ) {
+            return prev;
+          }
           const next = applyRecoveredBalls(prev, data);
           streamRef.current = next;
           return next;
@@ -166,7 +182,12 @@ export function useMatchSocket({
         const msg =
           err instanceof ApiError ? err.message : 'Unable to recover retained ball history.';
         setStream((prev) => {
-          if (prev.resyncCount !== expectedResyncCount) return prev;
+          if (
+            prev.resyncCount !== expectedResyncCount ||
+            prev.rollbackEpoch !== expectedRollbackEpoch
+          ) {
+            return prev;
+          }
           const next = applyHistoryRecoveryError(prev, msg);
           streamRef.current = next;
           return next;
@@ -177,7 +198,7 @@ export function useMatchSocket({
       cancelled = true;
       controller.abort();
     };
-  }, [matchId, connectionStatus, stream.resyncCount, recoveryNonce]);
+  }, [matchId, connectionStatus, stream.resyncCount, stream.rollbackEpoch, recoveryNonce]);
 
   useEffect(() => {
     if (!matchId) {
@@ -299,5 +320,6 @@ export function useMatchSocket({
     retryNow,
     retryHistoryRecovery,
     applyExternalSnapshot,
+    getStreamState,
   };
 }

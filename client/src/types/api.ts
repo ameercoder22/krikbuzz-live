@@ -101,7 +101,24 @@ export interface MatchesResponse {
 export interface SimulateResponse {
   ball: SerializedBall;
   match: SerializedMatch;
+  requestId?: string;
+  replayed?: boolean;
 }
+
+export type SimulationStatusResponse =
+  | {
+      status: 'committed';
+      requestId: string;
+      ball: SerializedBall;
+      match: SerializedMatch;
+    }
+  | {
+      status: 'pending' | 'not_found';
+      requestId: string;
+      match: SerializedMatch;
+    };
+
+export type ResyncReason = 'pruned' | 'ahead' | 'gap' | 'overflow';
 
 export interface LeaderboardEntry {
   userId: string;
@@ -116,6 +133,7 @@ export type ServerWsMessage =
       matchId: string;
       seq: number;
       match: SerializedMatch;
+      reason?: ResyncReason;
     }
   | {
       type: 'score';

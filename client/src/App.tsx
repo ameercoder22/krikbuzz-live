@@ -1,10 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthModal } from './components/auth/AuthModal';
 import { AppShell, type NavRouteId } from './components/layout/AppShell';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { useMatchSocket } from './hooks/useMatchSocket';
 import { ApiError, fetchMatches } from './lib/api';
 import { getTeamCode } from './lib/cricket';
+import {
+  compareMatchSnapshots,
+  createInitialMatchStreamState,
+  isIntentionalResetSnapshot,
+  mergeCachedMatchSnapshot,
+  type ApplyMatchSnapshotOptions,
+  type MatchStreamState,
+} from './lib/matchStream';
 import { DashboardPage } from './pages/DashboardPage';
 import { LiveMatchCentrePage } from './pages/LiveMatchCentrePage';
 import { MilestonePendingPage } from './pages/MilestonePendingPage';
@@ -62,6 +70,14 @@ function AppContent() {
   const [matchesError, setMatchesError] = useState<string | null>(null);
 
   const route = parseRoute(pathname);
+  const activeMatchIdRef = useRef<string | null>(null);
+  const resetGenerationsRef = useRef<Map<string, number>>(new Map());
+  const getStreamStateRef = useRef<() => MatchStreamState>(() =>
+    createInitialMatchStreamState(null)
+  );
+  const applyExternalSnapshotRef = useRef<
+    (match: SerializedMatch, options?: ApplyMatchSnapshotOptions) => void
+  >(() => {});
 
   useEffect(() => {
     const onPopState = () => setPathname(window.location.pathname);
@@ -70,11 +86,66 @@ function AppContent() {
   }, []);
 
   const loadMatches = useCallback(async (signal?: AbortSignal) => {
+    const startMatchId = activeMatchIdRef.current;
+    const startRollbackEpoch = getStreamStateRef.current().rollbackEpoch;
+    const startResetGenerations = new Map(resetGenerationsRef.current);
     setMatchesLoading(true);
     setMatchesError(null);
     try {
       const data = await fetchMatches(signal);
-      setMatches(data.matches);
+      if (signal?.aborted) return;
+
+      const currentActiveId = activeMatchIdRef.current;
+      const currentStream = getStreamStateRef.current();
+      const activeStreamMatch = currentStream.match;
+      const activeMatchResetWhileInFlight =
+        currentActiveId !== null &&
+        (startMatchId === currentActiveId
+          ? currentStream.rollbackEpoch !== startRollbackEpoch
+          : currentStream.rollbackEpoch > 0);
+
+      if (currentActiveId) {
+        const incomingActive = data.matches.find((m) => m.id === currentActiveId);
+        if (incomingActive && !activeMatchResetWhileInFlight) {
+          applyExternalSnapshotRef.current(incomingActive, {
+            expectedRollbackEpoch:
+              startMatchId === currentActiveId
+                ? startRollbackEpoch
+                : currentStream.rollbackEpoch,
+            keepExistingOnEqual: true,
+          });
+        }
+      }
+
+      setMatches((prev) => {
+        const prevById = new Map(prev.map((m) => [m.id, m]));
+        return data.matches.map((incoming) => {
+          if (incoming.id === currentActiveId && activeStreamMatch?.id === incoming.id) {
+            if (activeMatchResetWhileInFlight) {
+              return activeStreamMatch;
+            }
+            if (isIntentionalResetSnapshot(activeStreamMatch, incoming)) {
+              const prevGen = resetGenerationsRef.current.get(incoming.id) ?? 0;
+              resetGenerationsRef.current.set(incoming.id, prevGen + 1);
+              return incoming;
+            }
+            return compareMatchSnapshots(incoming, activeStreamMatch) > 0
+              ? incoming
+              : activeStreamMatch;
+          }
+          const existing = prevById.get(incoming.id) ?? null;
+          const currentGen = resetGenerationsRef.current.get(incoming.id) ?? 0;
+          const expectedGen = startResetGenerations.get(incoming.id) ?? 0;
+          const merged = mergeCachedMatchSnapshot(existing, incoming, {
+            currentResetGeneration: currentGen,
+            expectedResetGeneration: expectedGen,
+          });
+          if (existing && merged === incoming && isIntentionalResetSnapshot(existing, incoming)) {
+            resetGenerationsRef.current.set(incoming.id, currentGen + 1);
+          }
+          return merged;
+        });
+      });
     } catch (err) {
       if (signal?.aborted) return;
       setMatchesError(
@@ -108,19 +179,47 @@ function AppContent() {
     retryNow,
     retryHistoryRecovery,
     applyExternalSnapshot,
+    getStreamState,
   } = useMatchSocket({
     matchId: activeMatchId,
     initialMatch,
   });
 
+  activeMatchIdRef.current = activeMatchId;
+  getStreamStateRef.current = getStreamState;
+  applyExternalSnapshotRef.current = applyExternalSnapshot;
+  if (stream.match) {
+    const trackedGen = resetGenerationsRef.current.get(stream.match.id) ?? 0;
+    if (stream.rollbackEpoch > trackedGen) {
+      resetGenerationsRef.current.set(stream.match.id, stream.rollbackEpoch);
+    }
+  }
+
+  const [syncedLiveMatch, setSyncedLiveMatch] = useState<SerializedMatch | null>(null);
+
+  // One-way sync of every accepted live stream snapshot into the match-list cache
+  // so Dashboard and future refreshes stay aligned with the stream.
+  useEffect(() => {
+    const live = stream.match;
+    if (!live || syncedLiveMatch === live) {
+      return;
+    }
+    setSyncedLiveMatch(live);
+    setMatches((prev) => {
+      const existing = prev.find((m) => m.id === live.id);
+      if (!existing || existing === live) return prev;
+      return prev.map((m) => (m.id === live.id ? live : m));
+    });
+  }, [stream.match, syncedLiveMatch]);
+
   // Merge live WebSocket snapshot back into match list so Dashboard stays live too
   const mergedMatches = useMemo(() => {
     if (!stream.match) return matches;
     const live = stream.match;
-    const exists = matches.some((m) => m.id === live.id);
-    if (!exists) return matches;
+    if (syncedLiveMatch === live) return matches;
+    if (!matches.some((m) => m.id === live.id)) return matches;
     return matches.map((m) => (m.id === live.id ? live : m));
-  }, [matches, stream.match]);
+  }, [matches, stream.match, syncedLiveMatch]);
 
   useEffect(() => {
     document.title = getPageTitle(route, stream.match ?? initialMatch);
@@ -134,11 +233,17 @@ function AppContent() {
   }, []);
 
   const handleMatchUpdated = useCallback(
-    (updated: SerializedMatch) => {
+    (updated: SerializedMatch, expectedRollbackEpoch?: number) => {
       if (updated.id === activeMatchId) {
-        applyExternalSnapshot(updated);
+        applyExternalSnapshot(
+          updated,
+          expectedRollbackEpoch !== undefined ? { expectedRollbackEpoch } : undefined
+        );
+        return;
       }
-      setMatches((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setMatches((prev) =>
+        prev.map((m) => (m.id === updated.id ? mergeCachedMatchSnapshot(m, updated) : m))
+      );
     },
     [activeMatchId, applyExternalSnapshot]
   );
@@ -196,6 +301,7 @@ function AppContent() {
           user={user}
           token={token}
           onMatchUpdated={handleMatchUpdated}
+          onAuthoritativeSnapshot={handleMatchUpdated}
         />
       ) : null}
 

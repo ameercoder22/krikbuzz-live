@@ -1,11 +1,19 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { LiveMatchCentrePage } from '../pages/LiveMatchCentrePage';
 import {
   applyRecoveredBalls,
   applyWsMessage,
   createInitialMatchStreamState,
 } from '../lib/matchStream';
+import {
+  PENDING_SIMULATION_STORAGE_KEY,
+  getPendingSimulationKey,
+  readPendingSimulations,
+  subscribePendingSimulations,
+  writePendingSimulation,
+  clearPendingSimulation,
+} from '../lib/pendingSimulation';
 import type { PublicUser, SerializedMatch } from '../types/api';
 
 const MATCH: SerializedMatch = {
@@ -102,7 +110,12 @@ function buildPopulatedStream() {
 describe('LiveMatchCentrePage', () => {
   const originalFetch = globalThis.fetch;
 
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
   afterEach(() => {
+    window.localStorage.clear();
     globalThis.fetch = originalFetch;
     vi.restoreAllMocks();
   });
@@ -661,7 +674,7 @@ describe('LiveMatchCentrePage', () => {
     expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
   });
 
-  it('treats definite 403/409 rejection as unsuccessful without reconciling and allows another simulation attempt', async () => {
+  it('treats definite 403 rejection as unsuccessful without reconciling and allows another simulation attempt', async () => {
     const adminUser: PublicUser = {
       id: 'a1',
       email: 'admin@example.com',
@@ -673,8 +686,8 @@ describe('LiveMatchCentrePage', () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ error: 'This instance does not hold the active simulator lease' }), {
-          status: 409,
+        new Response(JSON.stringify({ error: 'Admin role required' }), {
+          status: 403,
           headers: { 'content-type': 'application/json' },
         })
       )
@@ -710,11 +723,10 @@ describe('LiveMatchCentrePage', () => {
     fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
 
     await waitFor(() => {
-      expect(
-        screen.getByText(/does not hold the active simulator lease/i)
-      ).toBeInTheDocument();
+      expect(screen.getByText(/Admin role required/i)).toBeInTheDocument();
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(readPendingSimulations('demo')).toEqual([]);
     expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
 
     fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
@@ -723,6 +735,187 @@ describe('LiveMatchCentrePage', () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(screen.getByText(/Delivered seq #4/i)).toBeInTheDocument();
+  });
+
+  it('treats initial POST 409 lease conflict as unconfirmed, keeps pending request persisted, and clears only after status reconciliation confirms commit', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const committedMatch: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    let submittedRequestId = '';
+    let statusCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate' && init?.method === 'POST') {
+        const headers = new Headers(init.headers);
+        submittedRequestId = headers.get('idempotency-key') ?? '';
+        return new Response(
+          JSON.stringify({ error: 'This instance does not hold the active simulator lease' }),
+          { status: 409, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url === `/api/matches/demo/simulate/${encodeURIComponent(submittedRequestId)}`) {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              status: 'not_found',
+              requestId: submittedRequestId,
+              match: MATCH,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'committed',
+            requestId: submittedRequestId,
+            ball: { ...buildPopulatedStream().balls[0], seq: 4, ballInOver: 4 },
+            match: committedMatch,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const onMatchUpdated = vi.fn();
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/is not confirmed on the server/i)).toBeInTheDocument();
+    });
+    expect(submittedRequestId).toBeTruthy();
+    expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual([submittedRequestId]);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Retry Pending Request/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Refresh Match State/i })).toBeInTheDocument();
+
+    // Subsequent status reconciliation confirms commit and clears the persisted request
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Match State/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Confirmed delivery seq #4/i)).toBeInTheDocument();
+    });
+    expect(onMatchUpdated).toHaveBeenCalledWith(committedMatch);
+    expect(readPendingSimulations('demo')).toEqual([]);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+  });
+
+  it('handles retry POST 409 consistently with initial POST by preserving pending request and reconciling status', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const committedMatch: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'retry-409-req',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+
+    let statusCalls = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate' && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({ error: 'This instance does not hold the active simulator lease' }),
+          { status: 409, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url === '/api/matches/demo/simulate/retry-409-req') {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return new Response(
+            JSON.stringify({ status: 'not_found', requestId: 'retry-409-req', match: MATCH }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (statusCalls === 2) {
+          return new Response(
+            JSON.stringify({ status: 'pending', requestId: 'retry-409-req', match: MATCH }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'committed',
+            requestId: 'retry-409-req',
+            ball: { ...buildPopulatedStream().balls[0], seq: 4, ballInOver: 4 },
+            match: committedMatch,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const onMatchUpdated = vi.fn();
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/is not confirmed on the server/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry Pending Request/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/is still processing on the server/i)).toBeInTheDocument();
+    });
+    expect(statusCalls).toBe(2);
+    expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual(['retry-409-req']);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Match State/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Confirmed delivery seq #4/i)).toBeInTheDocument();
+    });
+    expect(onMatchUpdated).toHaveBeenCalledWith(committedMatch);
+    expect(readPendingSimulations('demo')).toEqual([]);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
   });
 
   it('renders available deliveries and an accurate partial-history notice for an internal truncated gap', () => {
@@ -773,5 +966,1181 @@ describe('LiveMatchCentrePage', () => {
       screen.getByText('Delivery history contains gaps. The latest continuous section resumes at seq #14.')
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Retry History/i })).not.toBeInTheDocument();
+  });
+
+  it('persists pending simulation requestId across reload, does not clear on match advance, and retries idempotently', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const advancedMatch: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    const deliveredMatch: SerializedMatch = { ...MATCH, seq: 5, legalBallsInOver: 5 };
+    const sentRequestIds: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate' && init?.method === 'POST') {
+        const headers = new Headers(init.headers);
+        const body = init.body ? (JSON.parse(String(init.body)) as { requestId?: string }) : {};
+        const reqId = headers.get('idempotency-key') ?? body.requestId ?? '';
+        sentRequestIds.push(reqId);
+        if (sentRequestIds.length === 1) {
+          throw new TypeError('Network lost');
+        }
+        return new Response(
+          JSON.stringify({
+            ball: { ...buildPopulatedStream().balls[0], seq: 5, ballInOver: 5 },
+            match: deliveredMatch,
+            requestId: reqId,
+            replayed: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('/api/matches/demo/simulate/')) {
+        return new Response(
+          JSON.stringify({
+            status: 'not_found',
+            requestId: sentRequestIds[0],
+            match: advancedMatch,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const onMatchUpdated = vi.fn();
+    const { unmount } = render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/not confirmed on the server.*advanced from seq #3 to seq #4/i)).toBeInTheDocument();
+    });
+    expect(sentRequestIds).toHaveLength(1);
+    expect(sentRequestIds[0]).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+
+    // Simulate full reload (unmount + fresh mount) with advanced live match snapshot
+    unmount();
+
+    const { rerender } = render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={createInitialMatchStreamState(advancedMatch)}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/not confirmed on the server.*advanced from seq #3 to seq #4/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+
+    // Advancing stream.match again must NOT clear uncertainty
+    rerender(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={createInitialMatchStreamState({ ...advancedMatch, seq: 6 })}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+
+    // Retry Pending Request reuses the exact same requestId and clears uncertainty only after 200 OK
+    fireEvent.click(screen.getByRole('button', { name: /Retry Pending Request/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Delivered seq #5/i)).toBeInTheDocument();
+    });
+    expect(sentRequestIds).toHaveLength(2);
+    expect(sentRequestIds[1]).toBe(sentRequestIds[0]);
+    expect(window.localStorage.getItem('krikbuzz_pending_simulation_v1')).toBeNull();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+  });
+
+  it('clears persisted pending simulation on reload only after authoritative committed status confirmation', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const committedMatch: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    window.localStorage.setItem(
+      'krikbuzz_pending_simulation_v1',
+      JSON.stringify({
+        demo: {
+          matchId: 'demo',
+          requestId: 'persisted-req-99',
+          preSubmitSeq: 3,
+          preSubmitCycle: 1,
+          createdAt: '2026-12-22T08:00:00.000Z',
+        },
+      })
+    );
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate/persisted-req-99') {
+        return new Response(
+          JSON.stringify({
+            status: 'committed',
+            requestId: 'persisted-req-99',
+            ball: { ...buildPopulatedStream().balls[0], seq: 4, ballInOver: 4 },
+            match: committedMatch,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    globalThis.fetch = fetchMock;
+
+    const onMatchUpdated = vi.fn();
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Confirmed delivery seq #4/i)).toBeInTheDocument();
+    });
+    expect(onMatchUpdated).toHaveBeenCalledWith(committedMatch);
+    expect(window.localStorage.getItem('krikbuzz_pending_simulation_v1')).toBeNull();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url) === '/api/matches/demo/simulate')
+    ).toHaveLength(0);
+  });
+
+  it('syncs unresolved requests across tabs via storage events and clears only the confirmed requestId', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+
+    // Simulate two concurrent tabs writing distinct unresolved requests for the same match
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'tab-req-a',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:01.000Z',
+    });
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'tab-req-b',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:02.000Z',
+    });
+
+    expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual([
+      'tab-req-a',
+      'tab-req-b',
+    ]);
+
+    // Clearing request B must NOT delete request A
+    clearPendingSimulation('demo', 'tab-req-b');
+    expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual(['tab-req-a']);
+
+    // Re-add request B so UI sees both unresolved requests
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'tab-req-b',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:02.000Z',
+    });
+
+    // Verify independent per-request localStorage keys (no shared map overwrite)
+    const keyA = getPendingSimulationKey('demo', 'tab-req-a');
+    const keyB = getPendingSimulationKey('demo', 'tab-req-b');
+    expect(keyA).not.toBe(keyB);
+    const rawA = window.localStorage.getItem(keyA)!;
+    const rawB = window.localStorage.getItem(keyB)!;
+    expect(rawA).toBeTruthy();
+    expect(rawB).toBeTruthy();
+    expect(window.localStorage.getItem(PENDING_SIMULATION_STORAGE_KEY)).toBeNull();
+    window.localStorage.clear();
+
+    const committedMatchA: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate/tab-req-a') {
+        return new Response(
+          JSON.stringify({
+            status: 'committed',
+            requestId: 'tab-req-a',
+            ball: { ...buildPopulatedStream().balls[0], seq: 4, ballInOver: 4 },
+            match: committedMatchA,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url === '/api/matches/demo/simulate/tab-req-b') {
+        return new Response(
+          JSON.stringify({
+            status: 'not_found',
+            requestId: 'tab-req-b',
+            match: committedMatchA,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    globalThis.fetch = fetchMock;
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={vi.fn()}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+
+    // Simulate Tab A persisting both requests under independent keys and firing a storage event
+    await act(async () => {
+      window.localStorage.setItem(keyA, rawA);
+      window.localStorage.setItem(keyB, rawB);
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: keyA,
+          newValue: rawA,
+        })
+      );
+    });
+
+    // Tab B disables Simulate Next Ball, confirms tab-req-a, and keeps tab-req-b unresolved
+    await waitFor(() => {
+      expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual(['tab-req-b']);
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/tab-req-.*is not confirmed on the server/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+  });
+
+  it('refuses to send POST /simulate when localStorage.setItem fails', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock;
+
+    try {
+      expect(
+        writePendingSimulation({
+          matchId: 'demo',
+          requestId: 'req-fail',
+          preSubmitSeq: 3,
+          preSubmitCycle: 1,
+          createdAt: '2026-12-22T08:00:00.000Z',
+        })
+      ).toBe(false);
+
+      render(
+        <LiveMatchCentrePage
+          matchId="demo"
+          stream={buildPopulatedStream()}
+          connectionStatus="live"
+          reconnectAttempt={0}
+          connectionError={null}
+          onRetryConnection={vi.fn()}
+          matchesLoading={false}
+          matchesError={null}
+          onRetryMatches={vi.fn()}
+          user={adminUser}
+          token="admin-token"
+          onMatchUpdated={vi.fn()}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Could not persist the simulation request locally.*not submitted/i)
+        ).toBeInTheDocument();
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it('supports interleaved concurrent adds and clears without overwriting or resurrecting deleted requests', () => {
+    const recA = {
+      matchId: 'demo',
+      requestId: 'conc-a',
+      preSubmitSeq: 1,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:01.000Z',
+    };
+    const recB = {
+      matchId: 'demo',
+      requestId: 'conc-b',
+      preSubmitSeq: 1,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:02.000Z',
+    };
+    const recC = {
+      matchId: 'demo',
+      requestId: 'conc-c',
+      preSubmitSeq: 1,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:03.000Z',
+    };
+
+    expect(writePendingSimulation(recA)).toBe(true);
+    expect(writePendingSimulation(recB)).toBe(true);
+    clearPendingSimulation('demo', 'conc-a');
+    expect(writePendingSimulation(recC)).toBe(true);
+    clearPendingSimulation('demo', 'conc-b');
+
+    expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual(['conc-c']);
+    expect(window.localStorage.getItem(getPendingSimulationKey('demo', 'conc-a'))).toBeNull();
+    expect(window.localStorage.getItem(getPendingSimulationKey('demo', 'conc-b'))).toBeNull();
+    expect(window.localStorage.getItem(getPendingSimulationKey('demo', 'conc-c'))).not.toBeNull();
+
+    // Legacy v1 entry still hydrates alongside v2 and clears cleanly without touching v2
+    window.localStorage.setItem(
+      PENDING_SIMULATION_STORAGE_KEY,
+      JSON.stringify({
+        demo: {
+          matchId: 'demo',
+          requestId: 'legacy-1',
+          preSubmitSeq: 1,
+          preSubmitCycle: 1,
+          createdAt: '2026-12-22T07:59:00.000Z',
+        },
+      })
+    );
+    expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual([
+      'legacy-1',
+      'conc-c',
+    ]);
+    clearPendingSimulation('demo', 'legacy-1');
+    expect(readPendingSimulations('demo').map((r) => r.requestId)).toEqual(['conc-c']);
+    expect(window.localStorage.getItem(PENDING_SIMULATION_STORAGE_KEY)).toBeNull();
+  });
+
+  it('notifies same-document subscribers on write and clear without leaking listeners or breaking cross-tab storage events', () => {
+    const demoSubA = vi.fn();
+    const demoSubB = vi.fn();
+    const otherSub = vi.fn();
+
+    const unsubA = subscribePendingSimulations('demo', demoSubA);
+    const unsubB = subscribePendingSimulations('demo', demoSubB);
+    const unsubOther = subscribePendingSimulations('other-match', otherSub);
+
+    const rec = {
+      matchId: 'demo',
+      requestId: 'sub-req-1',
+      preSubmitSeq: 1,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:10:00.000Z',
+    };
+
+    expect(writePendingSimulation(rec)).toBe(true);
+    expect(demoSubA).toHaveBeenCalledTimes(1);
+    expect(demoSubB).toHaveBeenCalledTimes(1);
+    expect(demoSubA).toHaveBeenLastCalledWith([rec]);
+    expect(demoSubB).toHaveBeenLastCalledWith([rec]);
+    expect(otherSub).not.toHaveBeenCalled();
+
+    // Failed write must NOT notify subscribers
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    try {
+      expect(
+        writePendingSimulation({ ...rec, requestId: 'sub-req-fail' })
+      ).toBe(false);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+    expect(demoSubA).toHaveBeenCalledTimes(1);
+    expect(demoSubB).toHaveBeenCalledTimes(1);
+
+    // Clear v2 entry notifies both same-document subscribers
+    clearPendingSimulation('demo', 'sub-req-1');
+    expect(demoSubA).toHaveBeenCalledTimes(2);
+    expect(demoSubB).toHaveBeenCalledTimes(2);
+    expect(demoSubA).toHaveBeenLastCalledWith([]);
+    expect(demoSubB).toHaveBeenLastCalledWith([]);
+    expect(otherSub).not.toHaveBeenCalled();
+
+    // Legacy v1 entry clear also notifies same-document subscribers
+    const legacyRec = {
+      matchId: 'demo',
+      requestId: 'sub-legacy-1',
+      preSubmitSeq: 1,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:05:00.000Z',
+    };
+    window.localStorage.setItem(
+      PENDING_SIMULATION_STORAGE_KEY,
+      JSON.stringify({ demo: legacyRec })
+    );
+    clearPendingSimulation('demo', 'sub-legacy-1');
+    expect(demoSubA).toHaveBeenCalledTimes(3);
+    expect(demoSubB).toHaveBeenCalledTimes(3);
+    expect(demoSubA).toHaveBeenLastCalledWith([]);
+    expect(demoSubB).toHaveBeenLastCalledWith([]);
+
+    // Unsubscribing one subscriber (idempotently) stops notifications for it while keeping the other active
+    unsubA();
+    unsubA();
+    expect(writePendingSimulation(rec)).toBe(true);
+    expect(demoSubA).toHaveBeenCalledTimes(3);
+    expect(demoSubB).toHaveBeenCalledTimes(4);
+    expect(demoSubB).toHaveBeenLastCalledWith([rec]);
+
+    // Native cross-tab StorageEvent still notifies remaining subscriber
+    const key = getPendingSimulationKey('demo', 'sub-req-1');
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(rec) }));
+    expect(demoSubA).toHaveBeenCalledTimes(3);
+    expect(demoSubB).toHaveBeenCalledTimes(5);
+    expect(demoSubB).toHaveBeenLastCalledWith([rec]);
+
+    unsubB();
+    unsubOther();
+  });
+
+  it('updates a second mounted consumer in the same document when the first clears a pending simulation request', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const deliveredMatch: SerializedMatch = { ...MATCH, seq: 4, legalBallsInOver: 4 };
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'same-doc-req-1',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate/same-doc-req-1') {
+        return new Response(
+          JSON.stringify({
+            status: 'not_found',
+            requestId: 'same-doc-req-1',
+            match: MATCH,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url === '/api/matches/demo/simulate' && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ball: { ...buildPopulatedStream().balls[0], seq: 4, ballInOver: 4 },
+            match: deliveredMatch,
+            requestId: 'same-doc-req-1',
+            replayed: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    render(
+      <div>
+        <div data-testid="consumer-1">
+          <LiveMatchCentrePage
+            matchId="demo"
+            stream={buildPopulatedStream()}
+            connectionStatus="live"
+            reconnectAttempt={0}
+            connectionError={null}
+            onRetryConnection={vi.fn()}
+            matchesLoading={false}
+            matchesError={null}
+            onRetryMatches={vi.fn()}
+            user={adminUser}
+            token="admin-token"
+            onMatchUpdated={vi.fn()}
+          />
+        </div>
+        <div data-testid="consumer-2">
+          <LiveMatchCentrePage
+            matchId="demo"
+            stream={buildPopulatedStream()}
+            connectionStatus="live"
+            reconnectAttempt={0}
+            connectionError={null}
+            onRetryConnection={vi.fn()}
+            matchesLoading={false}
+            matchesError={null}
+            onRetryMatches={vi.fn()}
+            user={adminUser}
+            token="admin-token"
+            onMatchUpdated={vi.fn()}
+          />
+        </div>
+      </div>
+    );
+
+    const consumer1 = within(screen.getByTestId('consumer-1'));
+    const consumer2 = within(screen.getByTestId('consumer-2'));
+
+    await waitFor(() => {
+      expect(consumer1.getByText(/not confirmed on the server/i)).toBeInTheDocument();
+      expect(consumer2.getByText(/not confirmed on the server/i)).toBeInTheDocument();
+    });
+    expect(consumer1.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+    expect(consumer2.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+
+    // Consumer 1 retries and clears the pending request; Consumer 2 must update without reload
+    fireEvent.click(consumer1.getByRole('button', { name: /Retry Pending Request/i }));
+
+    await waitFor(() => {
+      expect(consumer1.getByText(/Delivered seq #4/i)).toBeInTheDocument();
+      expect(consumer2.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    });
+    expect(consumer2.queryByText(/not confirmed on the server/i)).not.toBeInTheDocument();
+    expect(readPendingSimulations('demo')).toEqual([]);
+  });
+
+  function createDeferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it('aborts active reconciliation and ignores delayed pending response when its pending request disappears', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const statusDeferred = createDeferred<Response>();
+    let statusSignal: AbortSignal | undefined;
+    const onMatchUpdated = vi.fn();
+
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'stale-pending-req',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/matches/demo/simulate/stale-pending-req') {
+        statusSignal = init?.signal ?? undefined;
+        return statusDeferred.promise;
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /Checking Status…/i })).toBeDisabled();
+    expect(statusSignal?.aborted).toBe(false);
+
+    // Another consumer confirms and clears the request while status lookup is in flight
+    act(() => {
+      clearPendingSimulation('demo', 'stale-pending-req');
+    });
+
+    expect(statusSignal?.aborted).toBe(true);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Delayed 'pending' response arrives after removal — must NOT restore stale warning
+    await act(async () => {
+      statusDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            status: 'pending',
+            requestId: 'stale-pending-req',
+            match: MATCH,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    expect(onMatchUpdated).not.toHaveBeenCalled();
+  });
+
+  it('aborts active reconciliation and ignores delayed not_found response when its pending request disappears', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const statusDeferred = createDeferred<Response>();
+    let statusSignal: AbortSignal | undefined;
+    const onMatchUpdated = vi.fn();
+
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'stale-notfound-req',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/matches/demo/simulate/stale-notfound-req') {
+        statusSignal = init?.signal ?? undefined;
+        return statusDeferred.promise;
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /Checking Status…/i })).toBeDisabled();
+
+    act(() => {
+      clearPendingSimulation('demo', 'stale-notfound-req');
+    });
+
+    expect(statusSignal?.aborted).toBe(true);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+
+    await act(async () => {
+      statusDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            status: 'not_found',
+            requestId: 'stale-notfound-req',
+            match: { ...MATCH, seq: 4 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    expect(onMatchUpdated).not.toHaveBeenCalled();
+  });
+
+  it('ignores delayed status lookup and fallback errors when the pending request disappears', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+
+    // Case A: status lookup fails after request disappears -> must NOT fall back to fetchMatches or show alert
+    const statusDeferredA = createDeferred<Response>();
+    const onMatchUpdatedA = vi.fn();
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'stale-err-status-req',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+
+    const fetchMockA = vi.fn((input: RequestInfo | URL) => {
+      if (String(input) === '/api/matches/demo/simulate/stale-err-status-req') {
+        return statusDeferredA.promise;
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+    globalThis.fetch = fetchMockA;
+
+    const { unmount } = render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdatedA}
+      />
+    );
+
+    act(() => {
+      clearPendingSimulation('demo', 'stale-err-status-req');
+    });
+
+    await act(async () => {
+      statusDeferredA.reject(new TypeError('Status request failed'));
+      await Promise.resolve();
+    });
+
+    expect(
+      fetchMockA.mock.calls.filter(([url]) => String(url) === '/api/matches')
+    ).toHaveLength(0);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    expect(onMatchUpdatedA).not.toHaveBeenCalled();
+
+    unmount();
+
+    // Case B: status lookup already fell back to fetchMatches; request disappears while fetchMatches is pending
+    const statusDeferredB = createDeferred<Response>();
+    const matchesDeferredB = createDeferred<Response>();
+    let matchesSignal: AbortSignal | undefined;
+    const onMatchUpdatedB = vi.fn();
+
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'stale-err-fallback-req',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:00.000Z',
+    });
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate/stale-err-fallback-req') {
+        return statusDeferredB.promise;
+      }
+      if (url === '/api/matches') {
+        matchesSignal = init?.signal ?? undefined;
+        return matchesDeferredB.promise;
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdatedB}
+      />
+    );
+
+    await act(async () => {
+      statusDeferredB.reject(new TypeError('Status unavailable'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(matchesSignal).toBeDefined();
+    });
+    expect(matchesSignal?.aborted).toBe(false);
+
+    act(() => {
+      clearPendingSimulation('demo', 'stale-err-fallback-req');
+    });
+
+    expect(matchesSignal?.aborted).toBe(true);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+
+    await act(async () => {
+      matchesDeferredB.reject(new TypeError('Fallback failed'));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    expect(onMatchUpdatedB).not.toHaveBeenCalled();
+  });
+
+  it('invalidates reconciliation before simulatingRef early return when request clears during post-failure reconciliation', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const postDeferred = createDeferred<Response>();
+    const statusDeferred = createDeferred<Response>();
+    let statusSignal: AbortSignal | undefined;
+    let submittedRequestId = '';
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/matches/demo/simulate' && init?.method === 'POST') {
+        const headers = new Headers(init.headers);
+        submittedRequestId = headers.get('idempotency-key') ?? '';
+        return postDeferred.promise;
+      }
+      if (url.startsWith('/api/matches/demo/simulate/')) {
+        statusSignal = init?.signal ?? undefined;
+        return statusDeferred.promise;
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+    expect(submittedRequestId).toBeTruthy();
+
+    await act(async () => {
+      postDeferred.reject(new TypeError('Failed to fetch'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(statusSignal).toBeDefined();
+    });
+    expect(statusSignal?.aborted).toBe(false);
+
+    // Clear the request externally while handleSimulate is still awaiting reconcilePendingSimulation
+    act(() => {
+      clearPendingSimulation('demo', submittedRequestId);
+    });
+
+    expect(statusSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      statusDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            status: 'pending',
+            requestId: submittedRequestId,
+            match: MATCH,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+  });
+
+  it('preserves normal reconciliation for a genuinely pending request when a sibling request is cleared', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const statusDeferred = createDeferred<Response>();
+    let statusSignal: AbortSignal | undefined;
+    const onMatchUpdated = vi.fn();
+
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'genuine-req-1',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:01.000Z',
+    });
+    writePendingSimulation({
+      matchId: 'demo',
+      requestId: 'sibling-req-2',
+      preSubmitSeq: 3,
+      preSubmitCycle: 1,
+      createdAt: '2026-12-22T08:00:02.000Z',
+    });
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/matches/demo/simulate/genuine-req-1') {
+        statusSignal = init?.signal ?? undefined;
+        return statusDeferred.promise;
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={buildPopulatedStream()}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /Checking Status…/i })).toBeDisabled();
+    expect(statusSignal?.aborted).toBe(false);
+
+    // Clearing a sibling request must NOT abort reconciliation for genuine-req-1
+    act(() => {
+      clearPendingSimulation('demo', 'sibling-req-2');
+    });
+    expect(statusSignal?.aborted).toBe(false);
+
+    await act(async () => {
+      statusDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            status: 'pending',
+            requestId: 'genuine-req-1',
+            match: MATCH,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/is still processing on the server/i)).toBeInTheDocument();
+    });
+    expect(onMatchUpdated).toHaveBeenCalledWith(MATCH);
+    expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Retry Pending Request/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Refresh Match State/i })).toBeInTheDocument();
+  });
+
+  it('does not emit a pre-reset POST /simulate match snapshot after rollbackEpoch advances, while accepting post-reset updates', async () => {
+    const adminUser: PublicUser = {
+      id: 'a1',
+      email: 'admin@example.com',
+      name: 'Match Admin',
+      role: 'admin',
+      tokenVersion: 0,
+    };
+    const postDeferred = createDeferred<Response>();
+    const postResetMatch: SerializedMatch = {
+      ...MATCH,
+      cycle: 1,
+      seq: 0,
+      innings1: { runs: 0, wickets: 0, legalBalls: 0, oversDisplay: '0.0', runRate: 0 },
+      updatedAt: '2026-12-22T09:05:00.000Z',
+    };
+    const postResetDelivered: SerializedMatch = {
+      ...postResetMatch,
+      seq: 1,
+      legalBallsInOver: 1,
+      innings1: { runs: 4, wickets: 0, legalBalls: 1, oversDisplay: '0.1', runRate: 24 },
+      updatedAt: '2026-12-22T09:06:00.000Z',
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(() => postDeferred.promise)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ball: { ...buildPopulatedStream().balls[0], seq: 1, ballInOver: 1 },
+            match: postResetDelivered,
+            replayed: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+    globalThis.fetch = fetchMock;
+
+    const onMatchUpdated = vi.fn();
+    const { rerender } = render(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={{ ...buildPopulatedStream(), rollbackEpoch: 0 }}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+
+    // An accepted reset advances rollbackEpoch while the pre-reset POST is still in flight
+    rerender(
+      <LiveMatchCentrePage
+        matchId="demo"
+        stream={{ ...createInitialMatchStreamState(postResetMatch), rollbackEpoch: 1 }}
+        connectionStatus="live"
+        reconnectAttempt={0}
+        connectionError={null}
+        onRetryConnection={vi.fn()}
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={adminUser}
+        token="admin-token"
+        onMatchUpdated={onMatchUpdated}
+      />
+    );
+
+    // Resolve the stale pre-reset POST with a higher pre-reset seq=4
+    await act(async () => {
+      postDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            ball: { ...buildPopulatedStream().balls[0], seq: 4, ballInOver: 4 },
+            match: { ...MATCH, seq: 4, legalBallsInOver: 4 },
+            replayed: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Simulate Next Ball/i })).toBeEnabled();
+    });
+    expect(onMatchUpdated).not.toHaveBeenCalled();
+
+    // A genuinely post-reset simulation request DOES emit its snapshot
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Next Ball/i }));
+    await waitFor(() => {
+      expect(onMatchUpdated).toHaveBeenCalledWith(postResetDelivered);
+    });
   });
 });

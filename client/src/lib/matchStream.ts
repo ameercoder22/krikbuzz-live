@@ -14,6 +14,7 @@ export interface MatchStreamState {
   activeCycle: number | null;
   hasResynced: boolean;
   resyncCount: number;
+  rollbackEpoch: number;
   lastMessageAt: string | null;
   historyStatus: HistoryStatus;
   historyGapFromSeq: number | null;
@@ -37,6 +38,7 @@ export function createInitialMatchStreamState(
     activeCycle: initialMatch?.cycle ?? null,
     hasResynced: false,
     resyncCount: 0,
+    rollbackEpoch: 0,
     lastMessageAt: null,
     historyStatus: 'complete',
     historyGapFromSeq: null,
@@ -50,30 +52,102 @@ export function getReconnectSince(state: MatchStreamState): number {
   return Math.max(0, state.lastBallSeq);
 }
 
-function isNewerAuthoritativeMatch(
-  state: MatchStreamState,
+function parseTimestampMs(ts?: string | null): number | null {
+  if (typeof ts !== 'string' || ts.trim().length === 0) {
+    return null;
+  }
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Compares two authoritative match snapshots by:
+ *   1. cycle (ascending)
+ *   2. seq (ascending)
+ *   3. updatedAt timestamp (ascending, only when both parse cleanly and differ)
+ *
+ * Returns >0 if candidate is newer, <0 if candidate is older, or 0 if equivalent
+ * (including when timestamps are equal or absent/unparseable).
+ */
+export function compareMatchSnapshots(
   candidate: SerializedMatch,
-  allowSameSeq: boolean
+  current: SerializedMatch
+): number {
+  if (candidate.cycle !== current.cycle) {
+    return candidate.cycle > current.cycle ? 1 : -1;
+  }
+  if (candidate.seq !== current.seq) {
+    return candidate.seq > current.seq ? 1 : -1;
+  }
+  const candidateMs = parseTimestampMs(candidate.updatedAt);
+  const currentMs = parseTimestampMs(current.updatedAt);
+  if (candidateMs !== null && currentMs !== null && candidateMs !== currentMs) {
+    return candidateMs > currentMs ? 1 : -1;
+  }
+  return 0;
+}
+
+export function isSnapshotAtLeastAsNew(
+  current: SerializedMatch | null,
+  candidate: SerializedMatch
 ): boolean {
-  if (!state.match || state.scoreCycle === null) {
-    return true;
+  if (!current) return true;
+  return compareMatchSnapshots(candidate, current) >= 0;
+}
+
+export function selectNewerMatchSnapshot(
+  current: SerializedMatch | null,
+  candidate: SerializedMatch
+): SerializedMatch {
+  if (!current) return candidate;
+  return compareMatchSnapshots(candidate, current) >= 0 ? candidate : current;
+}
+
+/**
+ * Returns true when `candidate` represents an intentional server reset back to
+ * `seq === 0` carrying a strictly newer `updatedAt` timestamp than `current`.
+ */
+export function isIntentionalResetSnapshot(
+  current: SerializedMatch | null,
+  candidate: SerializedMatch
+): boolean {
+  if (!current) return false;
+  if (candidate.seq !== 0) return false;
+  if (candidate.cycle >= current.cycle && current.seq === 0) return false;
+  const candidateMs = parseTimestampMs(candidate.updatedAt);
+  const currentMs = parseTimestampMs(current.updatedAt);
+  return candidateMs !== null && currentMs !== null && candidateMs > currentMs;
+}
+
+export interface MergeCachedMatchSnapshotOptions {
+  currentResetGeneration?: number;
+  expectedResetGeneration?: number;
+}
+
+/**
+ * Merges a cached match snapshot with an incoming snapshot: honors intentional
+ * resets back to `seq === 0` (strictly newer timestamp) while keeping normal
+ * cycle-first, sequence-second, timestamp-third ordering for all other updates.
+ * When reset generation options are provided and differ, ignores the stale
+ * candidate from an older generation.
+ */
+export function mergeCachedMatchSnapshot(
+  current: SerializedMatch | null,
+  candidate: SerializedMatch,
+  options?: MergeCachedMatchSnapshotOptions
+): SerializedMatch {
+  if (!current) return candidate;
+  if (
+    options?.currentResetGeneration !== undefined &&
+    options?.expectedResetGeneration !== undefined &&
+    options.currentResetGeneration !== options.expectedResetGeneration
+  ) {
+    return current;
   }
-  if (candidate.cycle > state.scoreCycle) {
-    return true;
+  if (isIntentionalResetSnapshot(current, candidate)) {
+    return candidate;
   }
-  if (candidate.cycle < state.scoreCycle) {
-    return false;
-  }
-  if (candidate.seq > state.scoreSeq) {
-    return true;
-  }
-  if (candidate.seq < state.scoreSeq) {
-    return false;
-  }
-  if (allowSameSeq) {
-    return true;
-  }
-  return candidate.updatedAt !== state.match.updatedAt;
+  return selectNewerMatchSnapshot(current, candidate);
 }
 
 function insertBallSorted(existing: SerializedBall[], next: SerializedBall): SerializedBall[] {
@@ -95,18 +169,56 @@ export function applyWsMessage(
 ): MatchStreamState {
   switch (msg.type) {
     case 'resync': {
+      const currentMatch = state.match;
+      const candidateMs = parseTimestampMs(msg.match.updatedAt);
+      const currentMs = parseTimestampMs(currentMatch?.updatedAt);
+      const isStrictlyOlderTs =
+        currentMatch !== null &&
+        candidateMs !== null &&
+        currentMs !== null &&
+        candidateMs < currentMs;
+
+      // Preserve explicit server rollbacks (client ahead of server) and intentional
+      // resets to seq === 0 (unless the seq === 0 snapshot is provably older by timestamp).
+      const isServerRollback =
+        msg.reason === 'ahead' || (msg.match.seq === 0 && !isStrictlyOlderTs);
+      const acceptScoreboard =
+        isServerRollback || isSnapshotAtLeastAsNew(currentMatch, msg.match);
+
+      // Ignore delayed older-cycle resyncs so they neither roll back the scoreboard
+      // nor wipe active-cycle ball history.
+      if (!isServerRollback && currentMatch && msg.match.cycle < currentMatch.cycle) {
+        return state;
+      }
+
+      // Ignore delayed stale seq === 0 resyncs carrying a strictly older timestamp.
+      if (msg.match.seq === 0 && !acceptScoreboard) {
+        return state;
+      }
+
+      const nextMatch = acceptScoreboard ? msg.match : currentMatch!;
+      const nextActiveCycle = isServerRollback
+        ? msg.match.cycle
+        : Math.max(state.activeCycle ?? nextMatch.cycle, nextMatch.cycle);
+      const didRollback =
+        isServerRollback &&
+        currentMatch !== null &&
+        compareMatchSnapshots(msg.match, currentMatch) < 0;
+      const nextRollbackEpoch = didRollback ? state.rollbackEpoch + 1 : state.rollbackEpoch;
       const nextSince = Math.max(0, msg.match.oldestRetainedSeq - 1);
+
       if (msg.match.seq === 0) {
         return {
-          match: msg.match,
-          scoreSeq: msg.match.seq,
-          scoreCycle: msg.match.cycle,
+          match: nextMatch,
+          scoreSeq: nextMatch.seq,
+          scoreCycle: nextMatch.cycle,
           balls: [],
           seenSeqs: new Set<number>(),
           lastBallSeq: nextSince,
-          activeCycle: msg.match.cycle,
+          activeCycle: nextActiveCycle,
           hasResynced: true,
           resyncCount: state.resyncCount + 1,
+          rollbackEpoch: nextRollbackEpoch,
           lastMessageAt: receivedAtIso,
           historyStatus: 'complete',
           historyGapFromSeq: null,
@@ -115,17 +227,18 @@ export function applyWsMessage(
           historyTruncatedBeforeSeq: null,
         };
       }
-      if (msg.match.oldestRetainedSeq > msg.match.seq) {
+      if (msg.match.oldestRetainedSeq > nextMatch.seq) {
         return {
-          match: msg.match,
-          scoreSeq: msg.match.seq,
-          scoreCycle: msg.match.cycle,
+          match: nextMatch,
+          scoreSeq: nextMatch.seq,
+          scoreCycle: nextMatch.cycle,
           balls: [],
           seenSeqs: new Set<number>(),
-          lastBallSeq: Math.min(nextSince, msg.match.seq),
-          activeCycle: msg.match.cycle,
+          lastBallSeq: Math.min(nextSince, nextMatch.seq),
+          activeCycle: nextActiveCycle,
           hasResynced: true,
           resyncCount: state.resyncCount + 1,
+          rollbackEpoch: nextRollbackEpoch,
           lastMessageAt: receivedAtIso,
           historyStatus: 'truncated',
           historyGapFromSeq: null,
@@ -135,19 +248,20 @@ export function applyWsMessage(
         };
       }
       return {
-        match: msg.match,
-        scoreSeq: msg.match.seq,
-        scoreCycle: msg.match.cycle,
+        match: nextMatch,
+        scoreSeq: nextMatch.seq,
+        scoreCycle: nextMatch.cycle,
         balls: [],
         seenSeqs: new Set<number>(),
         lastBallSeq: nextSince,
-        activeCycle: msg.match.cycle,
+        activeCycle: nextActiveCycle,
         hasResynced: true,
         resyncCount: state.resyncCount + 1,
+        rollbackEpoch: nextRollbackEpoch,
         lastMessageAt: receivedAtIso,
         historyStatus: 'incomplete',
         historyGapFromSeq: msg.match.oldestRetainedSeq,
-        historyGapToSeq: msg.match.seq,
+        historyGapToSeq: nextMatch.seq,
         historyError: null,
         historyTruncatedBeforeSeq:
           msg.match.oldestRetainedSeq > 1 ? msg.match.oldestRetainedSeq : null,
@@ -209,7 +323,7 @@ export function applyWsMessage(
 
     case 'score':
     case 'live': {
-      if (!isNewerAuthoritativeMatch(state, msg.match, true)) {
+      if (!isSnapshotAtLeastAsNew(state.match, msg.match)) {
         return state;
       }
 
@@ -250,12 +364,53 @@ export function applyWsMessage(
   }
 }
 
+export interface ApplyMatchSnapshotOptions {
+  expectedRollbackEpoch?: number;
+  keepExistingOnEqual?: boolean;
+}
+
 export function applyMatchSnapshot(
   state: MatchStreamState,
-  match: SerializedMatch
+  match: SerializedMatch,
+  options?: ApplyMatchSnapshotOptions
 ): MatchStreamState {
-  if (!isNewerAuthoritativeMatch(state, match, false)) {
+  if (
+    options?.expectedRollbackEpoch !== undefined &&
+    state.rollbackEpoch !== options.expectedRollbackEpoch
+  ) {
     return state;
+  }
+  if (state.match === match) {
+    return state;
+  }
+  const intentionalReset = isIntentionalResetSnapshot(state.match, match);
+  if (intentionalReset) {
+    return {
+      ...state,
+      match,
+      scoreSeq: match.seq,
+      scoreCycle: match.cycle,
+      balls: [],
+      seenSeqs: new Set<number>(),
+      lastBallSeq: Math.min(match.seq, Math.max(0, match.oldestRetainedSeq - 1)),
+      activeCycle: match.cycle,
+      resyncCount: state.resyncCount + 1,
+      rollbackEpoch: state.rollbackEpoch + 1,
+      historyStatus: 'complete',
+      historyGapFromSeq: null,
+      historyGapToSeq: null,
+      historyError: null,
+      historyTruncatedBeforeSeq: null,
+    };
+  }
+  if (state.match !== null) {
+    const cmp = compareMatchSnapshots(match, state.match);
+    if (cmp < 0 || (cmp === 0 && options?.keepExistingOnEqual)) {
+      return state;
+    }
+    if (cmp === 0 && JSON.stringify(state.match) === JSON.stringify(match)) {
+      return state;
+    }
   }
   return {
     ...state,
