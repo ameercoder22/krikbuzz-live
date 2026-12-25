@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   applyDelivery,
+  computeOpenPrediction,
   computePredictionPoints,
   computeRunRate,
   createFreshCycleState,
@@ -254,5 +255,76 @@ describe('Scoring Engine (pure functions)', () => {
     });
     expect(state.over).toBe(2);
     expect(state.legalBallsInOver).toBe(0);
+  });
+
+  it('computes openPrediction accurately across start, mid-over, wide-only, boundaries, innings, and cycle change', () => {
+    const base = { cycle: 1, innings: 1 as const, over: 1, legalBallsInOver: 0, currentOverRuns: 0 };
+    expect(computeOpenPrediction(base, 5)).toEqual({ cycle: 1, innings: 1, over: 1 });
+
+    // Mid-over legal ball locks over 1 and opens over 2
+    expect(computeOpenPrediction({ ...base, legalBallsInOver: 1 }, 5)).toEqual({
+      cycle: 1,
+      innings: 1,
+      over: 2,
+    });
+
+    // Wide-only delivery (legalBallsInOver=0, currentOverRuns=1) locks over 1
+    expect(computeOpenPrediction({ ...base, currentOverRuns: 1 }, 5)).toEqual({
+      cycle: 1,
+      innings: 1,
+      over: 2,
+    });
+
+    // Explicit DB ball flag locks even if counters were 0
+    expect(computeOpenPrediction(base, 5, true)).toEqual({
+      cycle: 1,
+      innings: 1,
+      over: 2,
+    });
+
+    // Over boundary (start of over 2 with no balls bowled) keeps over 2 open
+    expect(computeOpenPrediction({ ...base, over: 2 }, 5)).toEqual({
+      cycle: 1,
+      innings: 1,
+      over: 2,
+    });
+
+    // Final over of innings 1 before and after first ball
+    expect(computeOpenPrediction({ ...base, over: 5 }, 5)).toEqual({
+      cycle: 1,
+      innings: 1,
+      over: 5,
+    });
+    expect(computeOpenPrediction({ ...base, over: 5, legalBallsInOver: 1 }, 5)).toEqual({
+      cycle: 1,
+      innings: 2,
+      over: 1,
+    });
+
+    // Start of innings 2
+    expect(computeOpenPrediction({ ...base, innings: 2, over: 1 }, 5)).toEqual({
+      cycle: 1,
+      innings: 2,
+      over: 1,
+    });
+
+    // Final over of innings 2 before and after first ball -> rolls forward to cycle+1, innings 1, over 1
+    expect(computeOpenPrediction({ ...base, innings: 2, over: 5 }, 5)).toEqual({
+      cycle: 1,
+      innings: 2,
+      over: 5,
+    });
+    expect(computeOpenPrediction({ ...base, innings: 2, over: 5, legalBallsInOver: 1 }, 5)).toEqual({
+      cycle: 2,
+      innings: 1,
+      over: 1,
+    });
+
+    // Start of next cycle
+    expect(computeOpenPrediction({ ...base, cycle: 2, innings: 1, over: 1 }, 5)).toEqual({
+      cycle: 2,
+      innings: 1,
+      over: 1,
+    });
   });
 });

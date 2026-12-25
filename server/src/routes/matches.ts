@@ -1,9 +1,16 @@
 import { Router, type Request } from 'express';
+import mongoose from 'mongoose';
+import { z } from 'zod';
+import { env } from '../config/env.js';
 import { Match, type IMatch } from '../models/Match.js';
 import { Ball, type IBall } from '../models/Ball.js';
-import { requireAuth, requireRole } from '../middleware/auth.js';
+import { Prediction, type IPrediction } from '../models/Prediction.js';
+import { requireAuth, requireRole, type AuthRequest } from '../middleware/auth.js';
 import { LeaseNotHeldError } from '../services/lease.js';
+import { withMatchLock } from '../services/lock.js';
+import { computeOpenPrediction } from '../services/scoring.js';
 import {
+  computeLeaderboard,
   demoSimulator,
   findCommittedSimulationRequest,
   getSimulationRequestStatus,
@@ -12,6 +19,28 @@ import {
 import { serializeBall, serializeMatch } from '../services/realtime/hub.js';
 
 export const matchesRouter = Router();
+
+const createPredictionSchema = z.object({
+  innings: z.union([z.literal(1), z.literal(2)]),
+  over: z.number().int().min(1),
+  bucket: z.enum(['0-5', '6-10', '11+']),
+});
+
+function serializePrediction(p: IPrediction) {
+  return {
+    id: String(p._id),
+    matchId: p.matchId,
+    userId: String(p.userId),
+    cycle: p.cycle,
+    innings: p.innings,
+    over: p.over,
+    bucket: p.bucket,
+    points: p.points,
+    scored: p.scored,
+    void: p.void,
+    createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
+  };
+}
 
 const SIMULATION_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 
@@ -231,3 +260,142 @@ matchesRouter.post(
     }
   }
 );
+
+matchesRouter.get('/:id/predictions', requireAuth, async (req: AuthRequest, res, next) => {
+  try {
+    const matchId = String(req.params.id);
+    const userId = req.user?.id;
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const exists = await Match.exists({ _id: matchId });
+    if (!exists) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+
+    const predictions = await Prediction.find({
+      matchId,
+      userId: new mongoose.Types.ObjectId(userId),
+    })
+      .sort({ cycle: -1, innings: -1, over: -1 })
+      .lean<IPrediction[]>();
+
+    res.json({
+      predictions: predictions.map(serializePrediction),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+matchesRouter.post('/:id/predictions', requireAuth, async (req: AuthRequest, res, next) => {
+  try {
+    const matchId = String(req.params.id);
+    const userId = req.user?.id;
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const parsed = createPredictionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid prediction payload',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const { innings, over, bucket } = parsed.data;
+    const outcome = await withMatchLock(matchId, async () => {
+      const match = await Match.findById(matchId).lean<IMatch>();
+      if (!match) {
+        return { status: 404 as const, body: { error: 'Match not found' } };
+      }
+
+      const hasBallInCurrentOver =
+        match.legalBallsInOver > 0 ||
+        match.currentOverRuns > 0 ||
+        Boolean(
+          await Ball.exists({
+            matchId,
+            cycle: match.cycle,
+            innings: match.innings,
+            over: match.over,
+          })
+        );
+
+      const open = computeOpenPrediction(match, env.INNINGS_MAX_OVERS, hasBallInCurrentOver);
+      if (innings !== open.innings || over !== open.over) {
+        let reason: string;
+        if (innings === match.innings && over === match.over && hasBallInCurrentOver) {
+          reason = `Innings ${innings}, Over ${over} has already started and is locked`;
+        } else if (
+          innings < match.innings ||
+          (innings === match.innings && over < match.over)
+        ) {
+          reason = `Innings ${innings}, Over ${over} is already locked`;
+        } else {
+          reason = `Only Innings ${open.innings}, Over ${open.over} is currently open for predictions`;
+        }
+        return {
+          status: 409 as const,
+          body: { error: reason, openPrediction: open },
+        };
+      }
+
+      try {
+        const created = await Prediction.create({
+          userId: new mongoose.Types.ObjectId(userId),
+          matchId,
+          cycle: open.cycle,
+          innings: open.innings,
+          over: open.over,
+          bucket,
+        });
+        return {
+          status: 201 as const,
+          body: { prediction: serializePrediction(created.toObject() as IPrediction) },
+        };
+      } catch (err) {
+        const mongoErr = err as { code?: number };
+        if (mongoErr?.code === 11000) {
+          return {
+            status: 409 as const,
+            body: {
+              error: 'You have already predicted this over',
+              openPrediction: open,
+            },
+          };
+        }
+        throw err;
+      }
+    });
+
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) {
+    next(err);
+  }
+});
+
+matchesRouter.get('/:id/leaderboard', async (req, res, next) => {
+  try {
+    const matchId = String(req.params.id);
+    const exists = await Match.exists({ _id: matchId });
+    if (!exists) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+
+    const entries = await computeLeaderboard(matchId);
+    res.json({
+      matchId,
+      entries,
+    });
+  } catch (err) {
+    next(err);
+  }
+});

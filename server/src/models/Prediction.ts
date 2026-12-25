@@ -40,5 +40,6 @@ predictionSchema.index(
   { unique: true }
 );
 predictionSchema.index({ matchId: 1, cycle: 1, scored: 1 });
+predictionSchema.index({ matchId: 1, scored: 1, void: 1 });
 
 export const Prediction = mongoose.model<IPrediction>('Prediction', predictionSchema);

@@ -23,7 +23,13 @@ import {
   generateRandomDelivery,
   type DeliveryInput,
 } from './scoring.js';
-import { matchHub, serializeBall, serializeMatch, type MatchHub } from './realtime/hub.js';
+import {
+  matchHub,
+  serializeBall,
+  serializeMatch,
+  type LeaderboardEntry,
+  type MatchHub,
+} from './realtime/hub.js';
 
 const MAX_TX_RETRIES = 3;
 const MAX_COMMIT_RETRIES = 3;
@@ -334,7 +340,7 @@ export interface SimulateBallOptions {
   computeLeaderboard?: (
     matchId: string,
     cycle: number
-  ) => Promise<Array<{ userId: string; name: string; points: number }>>;
+  ) => Promise<LeaderboardEntry[]>;
 }
 
 /**
@@ -629,7 +635,7 @@ export async function executeBallTransaction(
 
   if (overEndedCycle !== null) {
     try {
-      const computeFn = options.computeLeaderboard ?? computeCycleLeaderboard;
+      const computeFn = options.computeLeaderboard ?? ((id: string) => computeLeaderboard(id));
       const entries = await computeFn(matchId, overEndedCycle);
       hub.broadcast(matchId, {
         type: 'leaderboard',
@@ -668,19 +674,23 @@ export async function simulateNextBall(
   }
 }
 
-export async function computeCycleLeaderboard(
-  matchId: string,
-  cycle: number
-): Promise<Array<{ userId: string; name: string; points: number }>> {
+export async function computeLeaderboard(matchId: string): Promise<LeaderboardEntry[]> {
   const rows = await Prediction.aggregate<{
     _id: mongoose.Types.ObjectId;
     points: number;
-    user: { name: string };
+    correct: number;
+    total: number;
+    name: string;
   }>([
-    { $match: { matchId, cycle, scored: true, void: false } },
-    { $group: { _id: '$userId', points: { $sum: { $ifNull: ['$points', 0] } } } },
-    { $sort: { points: -1, _id: 1 } },
-    { $limit: 50 },
+    { $match: { matchId, scored: true, void: false } },
+    {
+      $group: {
+        _id: '$userId',
+        points: { $sum: { $ifNull: ['$points', 0] } },
+        correct: { $sum: { $cond: [{ $eq: ['$points', 10] }, 1, 0] } },
+        total: { $sum: 1 },
+      },
+    },
     {
       $lookup: {
         from: 'users',
@@ -690,13 +700,31 @@ export async function computeCycleLeaderboard(
       },
     },
     { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
+    {
+      $addFields: {
+        name: { $ifNull: ['$user.name', 'Fan'] },
+        nameLower: { $toLower: { $ifNull: ['$user.name', 'Fan'] } },
+      },
+    },
+    { $sort: { points: -1, correct: -1, nameLower: 1, name: 1, _id: 1 } },
+    { $limit: 50 },
   ]);
 
-  return rows.map((r) => ({
+  return rows.map((r, idx) => ({
+    rank: idx + 1,
     userId: String(r._id),
-    name: r.user?.name ?? 'Fan',
+    name: r.name,
     points: r.points,
+    correct: r.correct,
+    total: r.total,
   }));
+}
+
+export async function computeCycleLeaderboard(
+  matchId: string,
+  _cycle?: number
+): Promise<LeaderboardEntry[]> {
+  return computeLeaderboard(matchId);
 }
 
 export async function pruneOldBalls(
