@@ -1,7 +1,11 @@
 import type {
   AuthResponse,
   BallsResponse,
+  CreatePredictionResponse,
+  LeaderboardResponse,
   MatchesResponse,
+  PredictionBucket,
+  PredictionsResponse,
   PublicUser,
   SimulateResponse,
   SimulationStatusResponse,
@@ -129,4 +133,39 @@ export function fetchSimulationRequestStatus(
       signal,
     }
   );
+}
+
+export function fetchUserPredictions(
+  matchId: string,
+  token: string,
+  signal?: AbortSignal
+): Promise<PredictionsResponse> {
+  const safeId = encodeURIComponent(matchId);
+  return requestJson<PredictionsResponse>(`/api/matches/${safeId}/predictions`, {
+    token,
+    signal,
+  });
+}
+
+export function submitPrediction(
+  matchId: string,
+  payload: { innings: 1 | 2; over: number; bucket: PredictionBucket },
+  token: string
+): Promise<CreatePredictionResponse> {
+  const safeId = encodeURIComponent(matchId);
+  return requestJson<CreatePredictionResponse>(`/api/matches/${safeId}/predictions`, {
+    method: 'POST',
+    body: payload,
+    token,
+  });
+}
+
+export function fetchLeaderboard(
+  matchId: string,
+  signal?: AbortSignal
+): Promise<LeaderboardResponse> {
+  const safeId = encodeURIComponent(matchId);
+  return requestJson<LeaderboardResponse>(`/api/matches/${safeId}/leaderboard`, {
+    signal,
+  });
 }

@@ -1,4 +1,10 @@
-import type { BallsResponse, SerializedBall, SerializedMatch, ServerWsMessage } from '../types/api';
+import type {
+  BallsResponse,
+  LeaderboardEntry,
+  SerializedBall,
+  SerializedMatch,
+  ServerWsMessage,
+} from '../types/api';
 
 export const MAX_CLIENT_BALLS = 500;
 
@@ -21,6 +27,8 @@ export interface MatchStreamState {
   historyGapToSeq: number | null;
   historyError: string | null;
   historyTruncatedBeforeSeq: number | null;
+  leaderboard: LeaderboardEntry[] | null;
+  leaderboardVersion: number;
 }
 
 export function createInitialMatchStreamState(
@@ -45,6 +53,8 @@ export function createInitialMatchStreamState(
     historyGapToSeq: null,
     historyError: null,
     historyTruncatedBeforeSeq: null,
+    leaderboard: null,
+    leaderboardVersion: 0,
   };
 }
 
@@ -225,6 +235,8 @@ export function applyWsMessage(
           historyGapToSeq: null,
           historyError: null,
           historyTruncatedBeforeSeq: null,
+          leaderboard: state.leaderboard,
+          leaderboardVersion: state.leaderboardVersion,
         };
       }
       if (msg.match.oldestRetainedSeq > nextMatch.seq) {
@@ -245,6 +257,8 @@ export function applyWsMessage(
           historyGapToSeq: null,
           historyError: null,
           historyTruncatedBeforeSeq: msg.match.oldestRetainedSeq,
+          leaderboard: state.leaderboard,
+          leaderboardVersion: state.leaderboardVersion,
         };
       }
       return {
@@ -265,6 +279,8 @@ export function applyWsMessage(
         historyError: null,
         historyTruncatedBeforeSeq:
           msg.match.oldestRetainedSeq > 1 ? msg.match.oldestRetainedSeq : null,
+        leaderboard: state.leaderboard,
+        leaderboardVersion: state.leaderboardVersion,
       };
     }
 
@@ -358,8 +374,15 @@ export function applyWsMessage(
     }
 
     case 'leaderboard':
+      return {
+        ...state,
+        leaderboard: msg.entries,
+        leaderboardVersion: state.leaderboardVersion + 1,
+        lastMessageAt: receivedAtIso,
+      };
+
     case 'chat':
-      // Handled in Milestones 4 and 5
+      // Handled in Milestone 5
       return state;
   }
 }

@@ -39,6 +39,12 @@ export interface BowlerStat {
   wickets: number;
 }
 
+export interface OpenPredictionWindow {
+  cycle: number;
+  innings: 1 | 2;
+  over: number;
+}
+
 export interface SerializedMatch {
   id: string;
   title: string;
@@ -62,6 +68,7 @@ export interface SerializedMatch {
   bowlerStats: BowlerStat[];
   target: number | null;
   oldestRetainedSeq: number;
+  openPrediction?: OpenPredictionWindow;
   updatedAt: string;
 }
 
@@ -120,10 +127,42 @@ export type SimulationStatusResponse =
 
 export type ResyncReason = 'pruned' | 'ahead' | 'gap' | 'overflow';
 
+export type PredictionBucket = '0-5' | '6-10' | '11+';
+
+export interface SerializedPrediction {
+  id: string;
+  matchId: string;
+  userId: string;
+  cycle: number;
+  innings: 1 | 2;
+  over: number;
+  bucket: PredictionBucket;
+  points: number | null;
+  scored: boolean;
+  void: boolean;
+  createdAt: string;
+}
+
+export interface PredictionsResponse {
+  predictions: SerializedPrediction[];
+}
+
+export interface CreatePredictionResponse {
+  prediction: SerializedPrediction;
+}
+
 export interface LeaderboardEntry {
+  rank: number;
   userId: string;
   name: string;
   points: number;
+  correct: number;
+  total: number;
+}
+
+export interface LeaderboardResponse {
+  matchId: string;
+  entries: LeaderboardEntry[];
 }
 
 export type ServerWsMessage =

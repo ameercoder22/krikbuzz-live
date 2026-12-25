@@ -1013,4 +1013,34 @@ describe('useMatchSocket reconnect & replay', () => {
       })
     ).toBe(postReset);
   });
+
+  it('stores live WS leaderboard entries, increments leaderboardVersion, and preserves leaderboard across resync', () => {
+    let state = createInitialMatchStreamState(makeMatch({ seq: 6 }));
+    expect(state.leaderboard).toBeNull();
+    expect(state.leaderboardVersion).toBe(0);
+
+    const entries = [
+      { rank: 1, userId: 'u1', name: 'Alice', points: 10, correct: 1, total: 1 },
+      { rank: 2, userId: 'u2', name: 'Bob', points: 3, correct: 0, total: 1 },
+    ];
+    state = applyWsMessage(state, {
+      type: 'leaderboard',
+      matchId: 'demo',
+      cycle: 1,
+      entries,
+    });
+    expect(state.leaderboard).toEqual(entries);
+    expect(state.leaderboardVersion).toBe(1);
+
+    // Resync must preserve existing leaderboard state while incrementing resyncCount
+    state = applyWsMessage(state, {
+      type: 'resync',
+      matchId: 'demo',
+      seq: 10,
+      match: makeMatch({ seq: 10, oldestRetainedSeq: 1 }),
+    });
+    expect(state.resyncCount).toBe(1);
+    expect(state.leaderboard).toEqual(entries);
+    expect(state.leaderboardVersion).toBe(1);
+  });
 });
