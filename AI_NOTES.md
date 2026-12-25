@@ -27,3 +27,9 @@ Log of AI-assisted work, verification, and issues caught/fixed.
   - Spreading a Mongoose subdocument (`{ ...m.innings1 }`) in `cloneSnapshot` copied Mongoose internal properties instead of plain numeric fields, causing `innings1.runs`/`wickets` to become `undefined`/`NaN`. Fixed by explicitly copying plain fields in `cloneSnapshot`.
   - Ensured `reconcileInsideLock` never re-acquires `withMatchLock` so post-failure recovery inside the simulator lock cannot deadlock.
   - Used `MongoMemoryReplSet` instead of standalone `MongoMemoryServer` so multi-document MongoDB transactions run in tests.
+
+## CodeRabbit round 1 (predictions): reviewed and deferred
+- **Older leaderboard HTTP request can overwrite a newer one:** Deferred because the current guard already protects against newer WebSocket leaderboard updates, and concurrent REST refreshes are rare with low blast radius during normal play.
+- **Older prediction fetch can replace newer state:** Deferred because prediction fetches are short single-user reads that converge on the next refresh, and adding request-sequence bookkeeping was kept out of this minimal fix.
+- **Stale response after sign-out and sign-in:** Deferred because switching accounts resets the user/token dependencies and aborts the main effect; a broader epoch guard is unnecessary for the current milestone scope.
+- **`cycle` is not sent with a prediction:** Deferred intentionally to match the brief's API contract (`{ innings, over, bucket }`), where the server always owns and assigns `cycle` to prevent spoofing.
