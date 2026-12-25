@@ -69,7 +69,7 @@ export function LeaderboardPage({
   const leaderboardVersionRef = useRef<number>(stream.leaderboardVersion);
   leaderboardVersionRef.current = stream.leaderboardVersion;
   const appliedWsVersionRef = useRef<number>(0);
-  const prevResyncCountRef = useRef<number>(stream.resyncCount);
+  const prevConnectionStatusRef = useRef<ConnectionStatus>(connectionStatus);
   const prevMatchIdRef = useRef<string>(matchId);
 
   const loadLeaderboard = useCallback(
@@ -112,12 +112,12 @@ export function LeaderboardPage({
     if (prevMatchIdRef.current !== matchId) {
       prevMatchIdRef.current = matchId;
       appliedWsVersionRef.current = 0;
-      prevResyncCountRef.current = stream.resyncCount;
+      prevConnectionStatusRef.current = connectionStatus;
       setEntries([]);
       setLoading(true);
       setError(null);
     }
-  }, [matchId, stream.resyncCount]);
+  }, [matchId, connectionStatus]);
 
   // Initial HTTP fetch (and manual retry)
   useEffect(() => {
@@ -140,18 +140,18 @@ export function LeaderboardPage({
     }
   }, [stream.leaderboard, stream.leaderboardVersion]);
 
-  // Refetch leaderboard from REST after a WebSocket resync
+  // Reload leaderboard from REST when WebSocket returns to "live" after reconnect
   useEffect(() => {
-    if (stream.resyncCount > prevResyncCountRef.current) {
-      prevResyncCountRef.current = stream.resyncCount;
+    const prevStatus = prevConnectionStatusRef.current;
+    prevConnectionStatusRef.current = connectionStatus;
+    if (prevStatus !== 'live' && connectionStatus === 'live') {
       const controller = new AbortController();
       void loadLeaderboard(controller.signal);
       return () => controller.abort();
     }
-    prevResyncCountRef.current = stream.resyncCount;
     return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stream.resyncCount, matchId]);
+  }, [connectionStatus, matchId]);
 
   const currentUserEntry = useMemo(() => {
     if (!user) return null;

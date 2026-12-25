@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { User, type PublicUser, type UserRole } from '../models/User.js';
 
@@ -28,7 +29,11 @@ export function signAuthToken(user: PublicUser): string {
   });
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required' });
@@ -41,18 +46,55 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
     return;
   }
 
+  let decoded: JwtPayload;
   try {
-    const decoded = jwt.verify(token, env.JWT_SECRET) as JwtPayload;
-    req.user = {
-      id: decoded.sub,
-      email: decoded.email,
-      name: decoded.name,
-      role: decoded.role,
-      tokenVersion: typeof decoded.tokenVersion === 'number' ? decoded.tokenVersion : -1,
-    };
-    next();
+    decoded = jwt.verify(token, env.JWT_SECRET) as JwtPayload;
   } catch {
     res.status(401).json({ error: 'Invalid or expired token' });
+    return;
+  }
+
+  if (typeof decoded.sub !== 'string' || !mongoose.Types.ObjectId.isValid(decoded.sub)) {
+    res.status(401).json({ error: 'Invalid or expired token' });
+    return;
+  }
+
+  const tokenVersion = typeof decoded.tokenVersion === 'number' ? decoded.tokenVersion : -1;
+
+  try {
+    const stored = await User.findById(decoded.sub)
+      .select('email name role tokenVersion')
+      .lean<{
+        _id: mongoose.Types.ObjectId;
+        email: string;
+        name: string;
+        role: UserRole;
+        tokenVersion?: number;
+      }>();
+    if (!stored) {
+      res.status(401).json({ error: 'Invalid or expired token' });
+      return;
+    }
+
+    const storedVersion = stored.tokenVersion ?? 0;
+    if (storedVersion !== tokenVersion) {
+      res.status(401).json({ error: 'Invalid or expired token' });
+      return;
+    }
+
+    const effectiveRole: UserRole =
+      decoded.role === 'admin' && stored.role === 'admin' ? 'admin' : 'fan';
+
+    req.user = {
+      id: String(stored._id),
+      email: stored.email,
+      name: stored.name,
+      role: effectiveRole,
+      tokenVersion: storedVersion,
+    };
+    next();
+  } catch (err) {
+    next(err);
   }
 }
 

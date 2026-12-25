@@ -833,11 +833,23 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
       name: 'Replacement Admin',
     });
 
-    // Old admin JWT still has role='admin' in payload, but DB role is now 'fan' -> 403
+    // Old admin JWT has a stale tokenVersion after demotion -> rejected with 401 by requireAuth
     const afterDemotion = await request(app)
       .post('/api/matches/demo/simulate')
       .set('Authorization', `Bearer ${oldAdminToken}`);
-    expect(afterDemotion.status).toBe(403);
+    expect(afterDemotion.status).toBe(401);
+
+    // Fresh login as the demoted user has current tokenVersion and role 'fan' -> 403
+    const demotedLogin = await request(app).post('/api/auth/login').send({
+      email: 'admin-revokable@krikbuzz.live',
+      password: 'AdminPassword!99',
+    });
+    expect(demotedLogin.status).toBe(200);
+    expect(demotedLogin.body.user.role).toBe('fan');
+    const demotedAttempt = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${demotedLogin.body.token as string}`);
+    expect(demotedAttempt.status).toBe(403);
 
     // Fan token behaves as before (403, never elevated)
     const fanSignup = await request(app).post('/api/auth/signup').send({
@@ -1027,11 +1039,11 @@ describe('PR #1 CodeRabbit Review Fixes (A–G)', () => {
       resetExisting: true,
     });
 
-    // Old token (tokenVersion=0) must STILL be rejected with 403 even though DB role is 'admin' again
+    // Old token (tokenVersion=0) must STILL be rejected with 401 even though DB role is 'admin' again
     const staleAttempt = await request(app)
       .post('/api/matches/demo/simulate')
       .set('Authorization', `Bearer ${oldToken}`);
-    expect(staleAttempt.status).toBe(403);
+    expect(staleAttempt.status).toBe(401);
 
     // Fresh login (tokenVersion=2) succeeds with 200
     const freshLogin = await request(app).post('/api/auth/login').send({

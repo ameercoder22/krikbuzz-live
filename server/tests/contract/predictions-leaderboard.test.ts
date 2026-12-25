@@ -759,4 +759,63 @@ describe('Milestone 4: Predictions & Leaderboard Contract', () => {
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
+
+  it('rejects revoked tokens (incremented tokenVersion) and deleted users with 401, while current tokens work and fans stay fans', async () => {
+    const fan = await createFan('Alice', 'alice-revoked');
+
+    // Simulate operator reset by incrementing tokenVersion
+    await User.updateOne({ _id: fan.userId }, { $inc: { tokenVersion: 1 } });
+
+    const staleGet = await request(app)
+      .get('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${fan.token}`);
+    expect(staleGet.status).toBe(401);
+
+    const stalePost = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${fan.token}`)
+      .send({ innings: 1, over: 1, bucket: '0-5' });
+    expect(stalePost.status).toBe(401);
+
+    // Re-login issues a token with the current tokenVersion -> works
+    const relogin = await request(app).post('/api/auth/login').send({
+      email: 'alice-revoked@example.com',
+      password: 'password123',
+    });
+    expect(relogin.status).toBe(200);
+    const currentToken = relogin.body.token as string;
+
+    const freshPost = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${currentToken}`)
+      .send({ innings: 1, over: 1, bucket: '0-5' });
+    expect(freshPost.status).toBe(201);
+
+    const freshGet = await request(app)
+      .get('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${currentToken}`);
+    expect(freshGet.status).toBe(200);
+    expect(freshGet.body.predictions).toHaveLength(1);
+
+    // Even if DB role is elevated without re-login, a fan JWT cannot gain admin access
+    await User.updateOne({ _id: fan.userId }, { $set: { role: 'admin' } });
+    const fanAdminAttempt = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${currentToken}`);
+    expect(fanAdminAttempt.status).toBe(403);
+
+    // Deleting the user immediately revokes their active token with 401
+    await User.deleteOne({ _id: fan.userId });
+
+    const deletedGet = await request(app)
+      .get('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${currentToken}`);
+    expect(deletedGet.status).toBe(401);
+
+    const deletedPost = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${currentToken}`)
+      .send({ innings: 1, over: 1, bucket: '6-10' });
+    expect(deletedPost.status).toBe(401);
+  });
 });

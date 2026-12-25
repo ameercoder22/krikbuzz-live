@@ -335,6 +335,112 @@ describe('PredictionsPage', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('Database temporarily unavailable');
     });
   });
+
+  it('reloads predictions when connection status returns to live after reconnect', async () => {
+    let getCount = 0;
+    const pendingPrediction: SerializedPrediction = {
+      id: 'pred-reconnect',
+      matchId: 'demo',
+      userId: FAN_USER.id,
+      cycle: 1,
+      innings: 1,
+      over: 1,
+      bucket: '0-5',
+      points: null,
+      scored: false,
+      void: false,
+      createdAt: '2026-12-25T10:00:00.000Z',
+    };
+    const scoredPrediction: SerializedPrediction = {
+      ...pendingPrediction,
+      points: 10,
+      scored: true,
+    };
+
+    global.fetch = vi.fn(async () => {
+      getCount += 1;
+      return makeJsonResponse({
+        predictions: [getCount === 1 ? pendingPrediction : scoredPrediction],
+      });
+    });
+
+    const stream = createInitialMatchStreamState(makeMatch());
+    const { rerender } = render(
+      <PredictionsPage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="live"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        token="jwt-token"
+        onSignInClick={vi.fn()}
+        onGoToMatch={vi.fn()}
+        onGoToLeaderboard={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(getCount).toBe(1);
+      expect(screen.getByText('PENDING')).toBeInTheDocument();
+    });
+
+    // Drop to reconnecting -> replaying -> live without incrementing resyncCount
+    rerender(
+      <PredictionsPage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="reconnecting"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        token="jwt-token"
+        onSignInClick={vi.fn()}
+        onGoToMatch={vi.fn()}
+        onGoToLeaderboard={vi.fn()}
+      />
+    );
+    rerender(
+      <PredictionsPage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="replaying"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        token="jwt-token"
+        onSignInClick={vi.fn()}
+        onGoToMatch={vi.fn()}
+        onGoToLeaderboard={vi.fn()}
+      />
+    );
+    expect(getCount).toBe(1);
+
+    rerender(
+      <PredictionsPage
+        matchId="demo"
+        stream={stream}
+        connectionStatus="live"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        token="jwt-token"
+        onSignInClick={vi.fn()}
+        onGoToMatch={vi.fn()}
+        onGoToLeaderboard={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(getCount).toBe(2);
+      expect(screen.getByText('+10 pts · Exact')).toBeInTheDocument();
+      expect(screen.getByText('10 pts')).toBeInTheDocument();
+    });
+  });
 });
 
 describe('LeaderboardPage', () => {
@@ -380,7 +486,6 @@ describe('LeaderboardPage', () => {
       expect(screen.getByText('No scored predictions yet')).toBeInTheDocument();
     });
 
-    // Trigger error -> retry flow via resync refetch
     const { unmount } = render(
       <LeaderboardPage
         matchId="demo-err"
@@ -443,9 +548,9 @@ describe('LeaderboardPage', () => {
     expect(within(rows[2]).getByText('2')).toBeInTheDocument();
   });
 
-  it('updates live from WS leaderboard message, ignores stale HTTP response, and refetches after resync', async () => {
+  it('updates live from WS leaderboard message, ignores stale HTTP response, and reloads when status returns to live', async () => {
     const initialHttpDeferred = makeDeferred<Response>();
-    const afterResyncEntries: LeaderboardEntry[] = [
+    const afterReconnectEntries: LeaderboardEntry[] = [
       { rank: 1, userId: FAN_USER.id, name: 'Alice', points: 30, correct: 3, total: 3 },
     ];
     let callCount = 0;
@@ -453,7 +558,7 @@ describe('LeaderboardPage', () => {
     global.fetch = vi.fn(() => {
       callCount += 1;
       if (callCount === 1) return initialHttpDeferred.promise;
-      return Promise.resolve(makeJsonResponse({ matchId: 'demo', entries: afterResyncEntries }));
+      return Promise.resolve(makeJsonResponse({ matchId: 'demo', entries: afterReconnectEntries }));
     });
 
     const baseStream: MatchStreamState = createInitialMatchStreamState(makeMatch());
@@ -510,15 +615,39 @@ describe('LeaderboardPage', () => {
     await Promise.resolve();
     expect(within(table).getByText('20')).toBeInTheDocument();
 
-    // Resync occurs -> must refetch leaderboard from REST and display updated 30 pts
-    const resyncedStream: MatchStreamState = {
-      ...wsStream,
-      resyncCount: 1,
-    };
+    // Reconnect cycle without changing resyncCount: live -> reconnecting -> replaying -> live
     rerender(
       <LeaderboardPage
         matchId="demo"
-        stream={resyncedStream}
+        stream={wsStream}
+        connectionStatus="reconnecting"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        onGoToPredictions={vi.fn()}
+        onGoToMatch={vi.fn()}
+      />
+    );
+    rerender(
+      <LeaderboardPage
+        matchId="demo"
+        stream={wsStream}
+        connectionStatus="replaying"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        onGoToPredictions={vi.fn()}
+        onGoToMatch={vi.fn()}
+      />
+    );
+    expect(callCount).toBe(1);
+
+    rerender(
+      <LeaderboardPage
+        matchId="demo"
+        stream={wsStream}
         connectionStatus="live"
         matchesLoading={false}
         matchesError={null}
@@ -533,5 +662,109 @@ describe('LeaderboardPage', () => {
       expect(callCount).toBe(2);
       expect(within(table).getByText('30')).toBeInTheDocument();
     });
+  });
+
+  it('ignores stale HTTP response on reconnect if a newer WS leaderboard arrives while in flight', async () => {
+    const reconnectHttpDeferred = makeDeferred<Response>();
+    let callCount = 0;
+
+    global.fetch = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve(
+          makeJsonResponse({
+            matchId: 'demo',
+            entries: [
+              { rank: 1, userId: FAN_USER.id, name: 'Alice', points: 10, correct: 1, total: 1 },
+            ],
+          })
+        );
+      }
+      return reconnectHttpDeferred.promise;
+    });
+
+    const baseStream: MatchStreamState = createInitialMatchStreamState(makeMatch());
+    const { rerender } = render(
+      <LeaderboardPage
+        matchId="demo"
+        stream={baseStream}
+        connectionStatus="live"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        onGoToPredictions={vi.fn()}
+        onGoToMatch={vi.fn()}
+      />
+    );
+
+    const table = await screen.findByRole('table', { name: 'Prediction leaderboard' });
+    expect(within(table).getByText('10')).toBeInTheDocument();
+
+    // Disconnect and reconnect to trigger HTTP reload (callCount === 2, still pending)
+    rerender(
+      <LeaderboardPage
+        matchId="demo"
+        stream={baseStream}
+        connectionStatus="reconnecting"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        onGoToPredictions={vi.fn()}
+        onGoToMatch={vi.fn()}
+      />
+    );
+    rerender(
+      <LeaderboardPage
+        matchId="demo"
+        stream={baseStream}
+        connectionStatus="live"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        onGoToPredictions={vi.fn()}
+        onGoToMatch={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(callCount).toBe(2);
+    });
+
+    // Newer WS leaderboard arrives while reconnect HTTP fetch is still in flight
+    rerender(
+      <LeaderboardPage
+        matchId="demo"
+        stream={{
+          ...baseStream,
+          leaderboard: [
+            { rank: 1, userId: FAN_USER.id, name: 'Alice', points: 40, correct: 4, total: 4 },
+          ],
+          leaderboardVersion: 1,
+        }}
+        connectionStatus="live"
+        matchesLoading={false}
+        matchesError={null}
+        onRetryMatches={vi.fn()}
+        user={FAN_USER}
+        onGoToPredictions={vi.fn()}
+        onGoToMatch={vi.fn()}
+      />
+    );
+    expect(within(table).getByText('40')).toBeInTheDocument();
+
+    // Stale reconnect HTTP response resolves with 20 -> MUST be ignored
+    reconnectHttpDeferred.resolve(
+      makeJsonResponse({
+        matchId: 'demo',
+        entries: [
+          { rank: 1, userId: FAN_USER.id, name: 'Alice', points: 20, correct: 2, total: 2 },
+        ],
+      })
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(within(table).getByText('40')).toBeInTheDocument();
   });
 });

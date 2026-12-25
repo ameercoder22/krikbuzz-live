@@ -133,11 +133,11 @@ export function PredictionsPage({
   const prevRefreshSignalRef = useRef<{
     matchId: string;
     lbVersion: number;
-    resyncCount: number;
+    connectionStatus: ConnectionStatus;
   }>({
     matchId,
     lbVersion: stream.leaderboardVersion,
-    resyncCount: stream.resyncCount,
+    connectionStatus,
   });
 
   const loadPredictions = useCallback(
@@ -176,29 +176,33 @@ export function PredictionsPage({
     return () => controller.abort();
   }, [loadPredictions, reloadNonce]);
 
-  // Refresh predictions after a live leaderboard update or resync so scored points stay current
+  // Refresh predictions after a live leaderboard update or when WebSocket returns to "live"
   useEffect(() => {
     const prev = prevRefreshSignalRef.current;
     prevRefreshSignalRef.current = {
       matchId,
       lbVersion: stream.leaderboardVersion,
-      resyncCount: stream.resyncCount,
+      connectionStatus,
     };
     if (prev.matchId !== matchId) {
       setSelectedBucket(null);
       setSubmitError(null);
       setStatusNotice(null);
       prevOpenWindowRef.current = null;
-      return;
+      return undefined;
     }
     if (
       user &&
       token &&
-      (stream.leaderboardVersion > prev.lbVersion || stream.resyncCount > prev.resyncCount)
+      (stream.leaderboardVersion > prev.lbVersion ||
+        (prev.connectionStatus !== 'live' && connectionStatus === 'live'))
     ) {
-      void loadPredictions();
+      const controller = new AbortController();
+      void loadPredictions(controller.signal);
+      return () => controller.abort();
     }
-  }, [matchId, stream.leaderboardVersion, stream.resyncCount, user, token, loadPredictions]);
+    return undefined;
+  }, [matchId, stream.leaderboardVersion, connectionStatus, user, token, loadPredictions]);
 
   // Detect live over-window advance and notify if user had an unsubmitted selection
   useEffect(() => {
