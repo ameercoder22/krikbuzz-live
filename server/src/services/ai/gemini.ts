@@ -26,6 +26,8 @@ export interface GeminiJsonRequest<T> {
   validate: ZodType<T, ZodTypeDef, unknown>;
   maxOutputTokens?: number;
   temperature?: number;
+  /** Overrides the model normally used for this purpose. */
+  model?: string;
 }
 
 const missingModels = new Set<string>();
@@ -36,8 +38,9 @@ export function resetGeminiState(): void {
   cooldownUntil.clear();
 }
 
-function modelFor(purpose: AiPurpose): string {
-  const configured = purpose === 'commentary' ? env.GEMINI_COMMENTARY_MODEL : env.GEMINI_MODEL;
+function modelFor(purpose: AiPurpose, override?: string): string {
+  const configured =
+    override ?? (purpose === 'commentary' ? env.GEMINI_COMMENTARY_MODEL : env.GEMINI_MODEL);
   return missingModels.has(configured) ? DEFAULT_GEMINI_MODEL : configured;
 }
 
@@ -61,7 +64,7 @@ function post(model: string, body: string, signal: AbortSignal): Promise<Respons
  */
 export async function generateJson<T>(req: GeminiJsonRequest<T>): Promise<T> {
   if (!isGeminiConfigured()) throw new AiUnavailableError('no API key configured');
-  let model = modelFor(req.purpose);
+  let model = modelFor(req.purpose, req.model);
   if (Date.now() < (cooldownUntil.get(model) ?? 0)) throw new AiUnavailableError('cooling down after a rate limit');
   if (!(await takeDailyBudget(req.purpose))) {
     throw new AiUnavailableError(`daily ${req.purpose} cap reached`);
