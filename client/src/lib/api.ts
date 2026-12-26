@@ -1,12 +1,14 @@
 import type {
   AuthResponse,
   BallsResponse,
+  ChatHistoryResponse,
   CreatePredictionResponse,
   LeaderboardResponse,
   MatchesResponse,
   PredictionBucket,
   PredictionsResponse,
   PublicUser,
+  SendChatResponse,
   SimulateResponse,
   SimulationStatusResponse,
 } from '../types/api';
@@ -167,5 +169,26 @@ export function fetchLeaderboard(
   const safeId = encodeURIComponent(matchId);
   return requestJson<LeaderboardResponse>(`/api/matches/${safeId}/leaderboard`, {
     signal,
+  });
+}
+
+export function fetchChatHistory(
+  matchId: string,
+  signal?: AbortSignal
+): Promise<ChatHistoryResponse> {
+  const safeId = encodeURIComponent(matchId);
+  return requestJson<ChatHistoryResponse>(`/api/matches/${safeId}/chat`, { signal });
+}
+
+export function sendChatMessage(
+  matchId: string,
+  text: string,
+  token: string
+): Promise<SendChatResponse> {
+  const safeId = encodeURIComponent(matchId);
+  return requestJson<SendChatResponse>(`/api/matches/${safeId}/chat`, {
+    method: 'POST',
+    body: { text },
+    token,
   });
 }

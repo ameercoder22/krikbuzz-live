@@ -11,6 +11,9 @@ dotenv.config({ path: rootEnvPath });
 const DEV_JWT_DEFAULT = 'dev-secret-change-me-in-production-32ch';
 const DEV_ADMIN_PASSWORD_DEFAULT = 'admin123456';
 
+/** gemini-2.5-flash-lite returns 404 for new API keys, so this is the default and the fallback. */
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
 const JWT_EXPIRES_IN_PATTERN =
   /^((?:\d+(?:\.\d+)?)|(?:\.\d+))\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|y|yr|yrs|year|years)?$/i;
 
@@ -71,7 +74,12 @@ const envSchema = z.object({
   BALL_INTERVAL_MS: z.coerce.number().int().min(200).default(2500),
   INNINGS_MAX_OVERS: z.coerce.number().int().min(1).max(50).default(5),
   BALL_RETENTION_HOURS: z.coerce.number().positive().default(1),
-  GEMINI_API_KEY: z.string().optional().default(''),
+  GEMINI_API_KEY: z.string().trim().optional().default(''),
+  GEMINI_MODEL: z
+    .string()
+    .trim()
+    .optional()
+    .transform((v) => v || DEFAULT_GEMINI_MODEL),
   GEMINI_COMMENTARY_DAILY_CAP: z.coerce.number().int().nonnegative().default(500),
   GEMINI_QA_DAILY_CAP: z.coerce.number().int().nonnegative().default(200),
   GEMINI_MODERATION_DAILY_CAP: z.coerce.number().int().nonnegative().default(500),

@@ -12,10 +12,16 @@ import {
   type ApplyMatchSnapshotOptions,
   type MatchStreamState,
 } from '../lib/matchStream';
-import type { BallsResponse, SerializedMatch, ServerWsMessage } from '../types/api';
+import type {
+  BallsResponse,
+  SerializedChatMessage,
+  SerializedMatch,
+  ServerWsMessage,
+} from '../types/api';
 
 export type ConnectionStatus = 'connecting' | 'replaying' | 'live' | 'reconnecting' | 'offline';
 
+const MAX_LIVE_CHAT = 200;
 const BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 10000];
 
 export interface WebSocketLike {
@@ -50,6 +56,8 @@ export interface UseMatchSocketOptions {
 
 export interface UseMatchSocketResult {
   stream: MatchStreamState;
+  /** Chat messages received over the socket since the page opened. */
+  liveChat: SerializedChatMessage[];
   connectionStatus: ConnectionStatus;
   reconnectAttempt: number;
   lastError: string | null;
@@ -74,6 +82,7 @@ export function useMatchSocket({
   );
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [liveChat, setLiveChat] = useState<SerializedChatMessage[]>([]);
   const [connectNonce, setConnectNonce] = useState(0);
   const [recoveryNonce, setRecoveryNonce] = useState(0);
 
@@ -96,6 +105,7 @@ export function useMatchSocket({
       const fresh = createInitialMatchStreamState(initialMatch);
       streamRef.current = fresh;
       setStream(fresh);
+      setLiveChat([]);
       setReconnectAttempt(0);
       setLastError(null);
     } else if (initialMatch) {
@@ -256,6 +266,12 @@ export function useMatchSocket({
 
         if (!parsed || typeof parsed.type !== 'string') return;
 
+        if (parsed.type === 'chat') {
+          const message = parsed;
+          setLiveChat((prev) => [...prev, message].slice(-MAX_LIVE_CHAT));
+          return;
+        }
+
         setStream((prev) => {
           const next = applyWsMessage(prev, parsed);
           streamRef.current = next;
@@ -314,6 +330,7 @@ export function useMatchSocket({
 
   return {
     stream,
+    liveChat,
     connectionStatus,
     reconnectAttempt,
     lastError,

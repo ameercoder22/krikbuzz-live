@@ -382,7 +382,7 @@ export function applyWsMessage(
       };
 
     case 'chat':
-      // Handled in Milestone 5
+      // Chat is kept outside the match stream: see liveChat in useMatchSocket.
       return state;
   }
 }

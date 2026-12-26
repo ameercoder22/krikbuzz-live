@@ -14,9 +14,9 @@ import {
   type MatchStreamState,
 } from './lib/matchStream';
 import { DashboardPage } from './pages/DashboardPage';
+import { FanChatPage } from './pages/FanChatPage';
 import { LeaderboardPage } from './pages/LeaderboardPage';
 import { LiveMatchCentrePage } from './pages/LiveMatchCentrePage';
-import { MilestonePendingPage } from './pages/MilestonePendingPage';
 import { PredictionsPage } from './pages/PredictionsPage';
 import type { SerializedMatch } from './types/api';
 
@@ -175,6 +175,7 @@ function AppContent() {
 
   const {
     stream,
+    liveChat,
     connectionStatus,
     reconnectAttempt,
     lastError: connectionError,
@@ -338,11 +339,13 @@ function AppContent() {
       ) : null}
 
       {route.navId === 'chat' ? (
-        <MilestonePendingPage
-          icon="forum"
-          title="Fan Chat & Ask the Match AI"
-          milestoneLabel="Milestones 5 & 6"
-          description="Moderated real-time fan chat and grounded Ask the Match AI will be connected once Milestones 5 and 6 are implemented."
+        <FanChatPage
+          matchId={activeMatchId ?? 'demo'}
+          connectionStatus={connectionStatus}
+          liveChat={liveChat}
+          user={user}
+          token={token}
+          onSignInClick={() => openAuthModal('login')}
           onGoToMatch={() => navigate(`/matches/${encodeURIComponent(activeMatchId ?? 'demo')}`)}
         />
       ) : null}
