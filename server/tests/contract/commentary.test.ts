@@ -199,6 +199,11 @@ describe('Milestone 6: ball commentary', () => {
       'Four more for Sharma, that is back-to-back boundaries',
       'Kohli applauds as Sharma finds the gap',
       'Sharma is dismissed by Starc',
+      'Sharma drives it through the covers for four',
+      'Sharma flicks it to square leg for four',
+      'Sharma sweeps to the leg side for four',
+      'Sharma lofts it over extra cover for four',
+      'Sharma drives it straight down the ground for four',
     ]) {
       expect(ok(bad), bad).toBe(false);
     }
