@@ -113,7 +113,7 @@ const NUMBER_WORDS: Record<string, number> = {
 };
 // Counts, milestones and field positions that one ball's data can never prove.
 const UNPROVABLE =
-  /\b(?:hat-?trick|half-century|milestone|partnership|(?:back-to-back|consecutive|successive)|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)|another|again|caught (?:behind|at|in|on)|slips?|mid-?(?:on|off|wicket)|long-?(?:on|off)|third man|point|gully)\b/i;
+  /\b(?:hat-?trick|half-century|milestone|partnership|(?:back-to-back|consecutive|successive)|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)|another|again|caught (?:behind|at|in|on)|slips?|mid-?(?:on|off|wicket)|long-?(?:on|off)|third man|point|gully|covers?|square|fine leg|(?:leg|off|on)[- ]?side|down the ground|midfield|straight)\b/i;
 const WICKET_WORDS = /\b(?:wicket|dismiss\w*|lbw|stumped|caught|bowled him|departs?|out!)/i;
 
 const surname = (name: string) => name.split(' ').at(-1)!.toLowerCase();
