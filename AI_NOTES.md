@@ -50,5 +50,13 @@ Log of AI-assisted work, verification, and issues caught/fixed.
   - Commentary is batched instead of one job per ball, because of the free limit.
   - If both AI moderation models are unavailable, the blocklist decides alone, instead of refusing all messages with 503.
   - A small "ball committed" hook was added to `simulator.ts`. Scoring and transactions were not changed.
-- **CodeRabbit:** no review was posted for PRs #4, #5, #6, #7 or #8 before merging, so there were no findings to handle or defer.
+- **CodeRabbit:** PRs #4 to #8 were merged before its review finished, which cancelled it. The chat and AI code (#5 to #8) was then reviewed through a separate review-only PR, #10. It found no Critical or Major issues. Findings about the docs were corrected; these Minor ones are deferred:
+  - *Commentary check:* some wrong wording can still pass, such as "bowled by" on a ball without a wicket, "zero runs" on a four, or "long on" written with a space.
+  - *Ask without Gemini:* keyword matching can answer with the team score for an unknown player or an earlier over, and can read the "S" of "Show Yadav" as an initial.
+  - *Commentary queue:* a failed save can skip the rest of its batch until the next restart fills it in; balls recovered after an unclear commit, or bowled during a deploy or shutdown, may get no live line.
+  - *Rare timing:* the score in a commentary line, or an answer that spans a match rollover, could use a newer snapshot.
+  - *Chat:* the index does not include `_id`, and the list may not follow new messages after 200 live ones.
+  - *Ask panel:* text typed while waiting for an answer is cleared.
+  - *Tests:* three tests depend on environment values or assert inside a mock.
+  - *Lease:* sockets may stay open if a renewal errors after the lease has already expired.
 - **Deferred:** the pause during a deploy (the old process does not release its lease); rate limits for login and sign-up; Redis for a second instance; wicket and innings summaries.

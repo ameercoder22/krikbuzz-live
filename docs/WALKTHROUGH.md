@@ -9,9 +9,9 @@ Open the live site five minutes early so it is awake. Have two browser windows r
 | 0–2 | Dashboard and match centre | What the app does. One Render service, one MongoDB, one URL |
 | 2–5 | Two windows side by side | The same ball reaches both. The database saves it first, then it is broadcast |
 | 5–8 | DevTools, Network, Offline for 15 seconds, then back online | The client sends its last `seq`; the missed balls arrive in order, then `live` |
-| 8–10 | Make a prediction, try it again | It locks on the first ball. A unique index stops a second pick |
+| 8–10 | Make a prediction and show the controls lock | It locks on the first ball. Behind the page, a unique index refuses a second pick with 409 |
 | 10–12 | Send a chat message, then a rude one | Blocklist, then Gemini. Blocked messages get 422 and are never saved |
-| 12–15 | Ask the score, a player's runs, then "How many runs has Dhoni scored?" | The model picks the question type; code computes the number; unknown things are refused |
+| 12–15 | Ask the score, a player's runs, then "Who will win the World Cup?" | The model picks the question type; code computes the number; unknown things are refused |
 | 15–18 | `scoring.ts`, `simulator.ts`, `hub.ts`, `askMatch.ts` | Walk through one ball |
 | 18–20 | `docs/LOAD_TEST.md` and the README scaling section | What was measured, and what breaks first |
 
@@ -35,7 +35,8 @@ score, then sends what is still stored.
 
 **How do you know every ball arrives within a second?**
 I ran 50 clients against the live site. In the longest run all 2,000 deliveries arrived and the largest gap between the
-first and last client was 406 ms. All clients were on one laptop, so it is not a test of 50 real networks.
+first and last client was 406 ms. Measured from the server's own timestamp, the slowest arrival was about
+773 ms, give or take half a second of clock error. All clients were on one laptop, so it is not a test of 50 real networks.
 
 **How is AI stopped from inventing stats?**
 For questions, the model never writes the answer. It picks from a fixed list, and code calculates the number from stored balls.

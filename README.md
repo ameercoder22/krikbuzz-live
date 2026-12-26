@@ -73,7 +73,7 @@ Errors look like `{ "error": "..." }`. Protected routes need `Authorization: Bea
 | `GET /api/matches/:id/chat` | public | `{ messages }`, latest 50, oldest first |
 | `POST /api/matches/:id/chat` `{text}` | signed in | 201 `{ message }`; 422 blocked; 429 too fast, with `Retry-After` |
 | `POST /api/matches/:id/ask` `{question}` | public | `{ "answer": "..." }`; 10 questions a minute |
-| `POST /api/matches/:id/simulate` | admin | bowls one ball now; 403 for a fan |
+| `POST /api/matches/:id/simulate` | admin | bowls one ball now; 403 for a fan. Send an `Idempotency-Key` header so a retry does not bowl twice |
 
 ```bash
 curl -X POST https://krikbuzz-live-3o4z.onrender.com/api/matches/demo/ask \
@@ -109,8 +109,9 @@ Connect to `/ws?matchId=demo&since=<last seq you have>`. Every message is JSON.
 4. It sends the buffered messages, skipping any ball already sent, then `live`.
 
 Registering first closes the gap where a ball could land between "read history" and "join live".
-`seq` makes duplicates easy to spot. Balls stay stored for the current match cycle and for at least
-an hour after older cycles; a client away for longer gets a `resync` and the balls still stored.
+`seq` makes duplicates easy to spot. Balls of the current match cycle are always kept; balls of finished
+cycles are kept for an hour after they were bowled. If a requested ball is gone, the client gets a
+`resync` and the balls still stored.
 
 ## Predictions
 
@@ -236,6 +237,8 @@ and mass reconnects would all query the database for replay. The order I would f
 - A deploy pauses the match for about 20 seconds (80 seconds once) while the new process takes over. No ball is lost.
 - Rate limits reset on restart. Login and sign-up have no rate limit yet.
 - The next innings starts at once, so if an innings ends early, over 1 of the next one never opens for predictions.
+- The commentary check catches common mistakes, not every possible wrong phrase. Commentary never feeds the score.
+- Without Gemini, keyword matching can misread a question, for example giving the team score for an unknown player.
 - Players and results are simulated; this is not a real match.
 
 **Dependency advisories.** At the last `npm audit --omit=dev` review, `mongodb`/`mongoose` and `zod` had

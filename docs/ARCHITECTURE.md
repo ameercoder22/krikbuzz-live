@@ -29,7 +29,7 @@ During a deploy, Render can run the old and new process together for a moment. B
 - Each takeover increases a **fencing token**.
 - Every ball's transaction checks the owner, token and expiry. A process that paused and woke up late
   has an old token, so its write is refused.
-- A process that loses the lease closes its sockets, so its fans reconnect to the new one with their last `seq`.
+- A process whose renewal is refused closes its sockets, so its fans reconnect with their last `seq`.
 
 ## Replay to live
 
@@ -50,7 +50,8 @@ sequenceDiagram
   H-->>C: live
 ```
 
-- Joining before reading means no ball can fall between history and live.
+- Within one process, joining before reading means no ball can fall between history and live. During a
+  deploy, two processes overlap and do not share broadcasts; a fan there catches up on the next reconnect.
 - If the database read already included ball 104, the buffered copy is skipped by `seq`.
 - Replay is read in batches of 50 and checked for gaps.
 - Limits protect the server: a 30 second replay timeout, 500 buffered messages, and slow live clients
@@ -69,7 +70,8 @@ stored. The REST route says the same with `truncated: true`. Missing data is alw
 ## Predictions under concurrency
 
 Saving a prediction and bowling a ball use the same match lock. So a prediction is either saved before
-the over's first ball, or it sees that ball and is refused with 409. It cannot slip in between.
+the over's first ball, or it sees that ball and is refused with 409. The lock is per process, so during
+the short overlap of a deploy a late prediction is possible.
 Two identical requests racing are stopped by the unique index: one succeeds, the other gets 409.
 
 ## AI never blocks the match
