@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { generateJson } from './ai/gemini.js';
 
 // Whole words only, so innocent words that contain one of these are not blocked.
@@ -69,27 +70,32 @@ Set allowed to false for abuse aimed at a person or group, hate, slurs, threats,
 Set allowed to true for normal fan talk: excitement, jokes, rivalry between teams, and criticism of play such as "terrible shot" or "India is getting smashed".`;
 
 /**
- * Local blocklist first, then Gemini. If Gemini is down, slow, over its cap or returns something
- * invalid, the blocklist verdict stands, so chat keeps working when the free AI quota runs out.
+ * Local blocklist first, then Gemini. One slow or failed reply must not let abuse through, so a
+ * second model is asked before giving up. If both fail (or the daily cap is used), the blocklist
+ * verdict stands, so chat keeps working when the free AI quota runs out.
  */
 export async function isMessageAllowed(text: string): Promise<boolean> {
   if (isBlockedLocally(text)) return false;
-  try {
-    const verdict = await generateJson({
-      purpose: 'moderation',
-      system: MODERATION_PROMPT,
-      input: { message: text },
-      responseSchema: {
-        type: 'OBJECT',
-        properties: { allowed: { type: 'BOOLEAN' } },
-        required: ['allowed'],
-      },
-      validate: verdictSchema,
-      maxOutputTokens: 50,
-    });
-    return verdict.allowed;
-  } catch (err) {
-    console.warn('Chat moderation used the local blocklist only:', (err as Error).message);
-    return true;
+  for (const model of [env.GEMINI_MODEL, env.GEMINI_COMMENTARY_MODEL]) {
+    try {
+      const verdict = await generateJson({
+        purpose: 'moderation',
+        model,
+        system: MODERATION_PROMPT,
+        input: { message: text },
+        responseSchema: {
+          type: 'OBJECT',
+          properties: { allowed: { type: 'BOOLEAN' } },
+          required: ['allowed'],
+        },
+        validate: verdictSchema,
+        maxOutputTokens: 50,
+      });
+      return verdict.allowed;
+    } catch (err) {
+      console.warn(`Chat moderation got no verdict from ${model}:`, (err as Error).message);
+    }
   }
+  console.warn('Chat moderation used the local blocklist only');
+  return true;
 }

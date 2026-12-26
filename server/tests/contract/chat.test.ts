@@ -140,6 +140,17 @@ describe('Milestone 5: fan chat', () => {
     expect(await ChatMessage.countDocuments()).toBe(0);
   });
 
+  it('asks a second model when the first one fails, and obeys its verdict', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { token } = await createFan();
+    generateJson
+      .mockRejectedValueOnce(new AiUnavailableError('timed out'))
+      .mockResolvedValueOnce({ allowed: false });
+    expect((await send(token, 'a subtle insult')).status).toBe(422);
+    expect(generateJson).toHaveBeenCalledTimes(2);
+    expect(generateJson.mock.calls[1][0].model).not.toBe(generateJson.mock.calls[0][0].model);
+  });
+
   it('falls back to the blocklist when Gemini is unavailable', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     generateJson.mockRejectedValue(new AiUnavailableError('timed out'));
