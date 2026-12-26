@@ -183,6 +183,10 @@ export interface SendChatResponse {
   message: SerializedChatMessage;
 }
 
+export interface AskResponse {
+  answer: string;
+}
+
 export type ServerWsMessage =
   | SerializedBall
   | {

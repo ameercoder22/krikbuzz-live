@@ -1,3 +1,4 @@
+import { AskPanel } from '../components/ask/AskPanel';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { Button } from '../components/ui/Button';
 import { StatusBadge, type StatusBadgeVariant } from '../components/ui/Badge';
@@ -46,14 +47,21 @@ export function FanChatPage({
         </Button>
       </header>
 
-      <ChatPanel
-        matchId={matchId}
-        connectionStatus={connectionStatus}
-        liveChat={liveChat}
-        user={user}
-        token={token}
-        onSignInClick={onSignInClick}
-      />
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 md:gap-6 items-start">
+        <div className="lg:col-span-7 min-w-0">
+          <ChatPanel
+            matchId={matchId}
+            connectionStatus={connectionStatus}
+            liveChat={liveChat}
+            user={user}
+            token={token}
+            onSignInClick={onSignInClick}
+          />
+        </div>
+        <div className="lg:col-span-5 min-w-0 order-first lg:order-none">
+          <AskPanel matchId={matchId} token={token} />
+        </div>
+      </div>
     </div>
   );
 }
