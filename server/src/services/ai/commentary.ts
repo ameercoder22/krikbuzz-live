@@ -148,7 +148,7 @@ export function isGroundedLine(text: string, b: BallData, facts: BallFacts): boo
   }
   if (b.batterRuns !== 6 && /\bmaximum\b/.test(lower)) return false;
   if (b.batterRuns < 4 && /\b(?:boundary|ropes?)\b/.test(lower)) return false;
-  if (totalRuns > 0 && /\b(?:dot ball|no runs?|scoreless)\b/.test(lower)) return false;
+  if (totalRuns > 0 && /\b(?:dot[- ]ball|no runs?|scoreless)\b/.test(lower)) return false;
 
   const involved = new Set([surname(b.batter), surname(b.bowler)]);
   return !tokens.some((t) => ALL_SURNAMES.has(t) && !involved.has(t));

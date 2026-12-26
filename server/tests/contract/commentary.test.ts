@@ -212,6 +212,7 @@ describe('Milestone 6: ball commentary', () => {
       'Sharma scores 0 runs off Starc.',
       'Sharma takes 1 run off Starc.',
       'Dot ball from Starc to Sharma.',
+      'Sharma plays a dot-ball off Starc.',
     ]) {
       expect(ok(bad), bad).toBe(false);
     }
