@@ -113,8 +113,8 @@ const NUMBER_WORDS: Record<string, number> = {
 };
 // Counts, milestones and field positions that one ball's data can never prove.
 const UNPROVABLE =
-  /\b(?:hat-?trick|half-century|milestone|partnership|(?:back-to-back|consecutive|successive)|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)|another|again|caught (?:behind|at|in|on)|slips?|mid-?(?:on|off|wicket)|long-?(?:on|off)|third man|point|gully|covers?|square|fine leg|(?:leg|off|on)[- ]?side|down the ground|midfield|straight)\b/i;
-const WICKET_WORDS = /\b(?:wicket|dismiss\w*|lbw|stumped|caught|bowled him|departs?|out!)/i;
+  /\b(?:hat-?trick|half-century|milestone|partnership|(?:back-to-back|consecutive|successive)|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)|another|again|caught (?:behind|at|in|on)|slips?|mid[- ]?(?:on|off|wicket)|long[- ]?(?:on|off)|third man|point|gully|covers?|square|fine leg|(?:leg|off|on)[- ]?side|down the ground|midfield|straight)\b/i;
+const WICKET_WORDS = /\b(?:wicket|dismiss\w*|lbw|stumped|caught|bowled|departs?|out!)/i;
 
 const surname = (name: string) => name.split(' ').at(-1)!.toLowerCase();
 const ALL_SURNAMES = new Set(
@@ -127,20 +127,17 @@ export function isGroundedLine(text: string, b: BallData, facts: BallFacts): boo
   if (line.length === 0 || line.length > MAX_LINE_LENGTH || /[\r\n]/.test(line)) return false;
 
   const totalRuns = b.batterRuns + b.extraRuns;
-  const allowed = new Set([
-    facts.over,
-    ...(facts.scoreAfter?.split('/') ?? []),
-    String(b.over),
-    String(b.batterRuns),
-    String(b.extraRuns),
-    String(totalRuns),
-  ]);
-  if ((line.match(/\d+(?:\.\d+)?/g) ?? []).some((n) => !allowed.has(n))) return false;
+  // Runs that may be claimed. Zero only counts when nothing was scored.
+  const runValues = new Set([b.batterRuns, b.extraRuns, totalRuns].filter((n) => n > 0 || totalRuns === 0));
 
   const lower = line.toLowerCase();
+  // The exact score and over may be quoted. Any other number must be this ball's runs.
+  const numbers = lower.match(/\d+\/\d+|over \d+(?:\.\d+)?|\d+(?:\.\d+)?/g) ?? [];
+  const quotable = new Set([facts.scoreAfter, facts.over, `over ${facts.over}`, `over ${b.over}`]);
+  if (numbers.some((n) => !quotable.has(n) && !runValues.has(Number(n)))) return false;
+
   const tokens = lower.match(/[a-z]+/g) ?? [];
   // A number written as a word must describe this ball's runs.
-  const runValues = new Set([b.batterRuns, b.extraRuns, totalRuns]);
   if (tokens.some((t) => Object.hasOwn(NUMBER_WORDS, t) && !runValues.has(NUMBER_WORDS[t]))) return false;
   if (UNPROVABLE.test(line)) return false;
 
@@ -150,6 +147,8 @@ export function isGroundedLine(text: string, b: BallData, facts: BallFacts): boo
     if (otherKinds.some((k) => lower.includes(k))) return false;
   }
   if (b.batterRuns !== 6 && /\bmaximum\b/.test(lower)) return false;
+  if (b.batterRuns < 4 && /\b(?:boundary|ropes?)\b/.test(lower)) return false;
+  if (totalRuns > 0 && /\b(?:dot[- ]ball|no runs?|scoreless)\b/.test(lower)) return false;
 
   const involved = new Set([surname(b.batter), surname(b.bowler)]);
   return !tokens.some((t) => ALL_SURNAMES.has(t) && !involved.has(t));

@@ -205,9 +205,20 @@ describe('Milestone 6: ball commentary', () => {
       'Sharma sweeps to the leg side for four',
       'Sharma lofts it over extra cover for four',
       'Sharma drives it straight down the ground for four',
+      'Sharma lofts Starc over long on for four',
+      'Sharma pushes Starc past mid off for four',
+      'Sharma is bowled by Starc.',
+      'Sharma scores zero runs off Starc.',
+      'Sharma scores 0 runs off Starc.',
+      'Sharma takes 1 run off Starc.',
+      'Dot ball from Starc to Sharma.',
+      'Sharma plays a dot-ball off Starc.',
     ]) {
       expect(ok(bad), bad).toBe(false);
     }
+
+    const single = await bowl(1);
+    expect(isGroundedLine('Sharma finds the boundary off Starc.', single.ball, buildFacts(single.ball, single.match))).toBe(false);
 
     const out = await bowl(0, true);
     const outFacts = buildFacts(out.ball, out.match);

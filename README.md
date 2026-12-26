@@ -135,7 +135,7 @@ are used and no AI call is made.
 
 **Ask the match.** The model only maps the question to a fixed intent and, if needed, a listed player.
 Code reads the current match's balls, computes the figure and writes the sentence. Questions the data cannot answer
-are refused. If Gemini is down, keyword matching picks the intent.
+are refused. If Gemini is down, keyword matching picks the intent and refuses any question with a word it does not know.
 
 **Moderation.** A local blocklist runs first, then Gemini. If that call fails, a second model is asked.
 If both fail or the daily cap is used, the blocklist alone decides, so chat keeps working but subtle abuse may get through. This is a deliberate choice.
@@ -238,7 +238,7 @@ and mass reconnects would all query the database for replay. The order I would f
 - Rate limits reset on restart. Login and sign-up have no rate limit yet.
 - The next innings starts at once, so if an innings ends early, over 1 of the next one never opens for predictions.
 - The commentary check catches common mistakes, not every possible wrong phrase. Commentary never feeds the score.
-- Without Gemini, keyword matching can misread a question, for example giving the team score for an unknown player.
+- Without Gemini, Ask understands only a fixed list of words and refuses the rest, so unusual wording may be refused.
 - Players and results are simulated; this is not a real match.
 
 **Dependency advisories.** At the last `npm audit --omit=dev` review, `mongodb`/`mongoose` and `zod` had
