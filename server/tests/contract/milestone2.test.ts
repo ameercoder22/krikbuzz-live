@@ -475,13 +475,13 @@ describe('Milestone 2: Transactions, Reconcile, Retention, Balls/Simulate, WS Re
         type: 'leaderboard',
         matchId: 'demo',
         cycle: 1,
-        entries: [{ userId: 'u1', name: 'Old', points: 3 }],
+        entries: [{ rank: 1, userId: 'u1', name: 'Old', points: 3, correct: 0, total: 1 }],
       });
       hub.broadcast('demo', {
         type: 'leaderboard',
         matchId: 'demo',
         cycle: 1,
-        entries: [{ userId: 'u1', name: 'Latest', points: 10 }],
+        entries: [{ rank: 1, userId: 'u1', name: 'Latest', points: 10, correct: 1, total: 1 }],
       });
       hub.broadcast('demo', {
         type: 'chat',

@@ -14,8 +14,10 @@ import {
   type MatchStreamState,
 } from './lib/matchStream';
 import { DashboardPage } from './pages/DashboardPage';
+import { LeaderboardPage } from './pages/LeaderboardPage';
 import { LiveMatchCentrePage } from './pages/LiveMatchCentrePage';
 import { MilestonePendingPage } from './pages/MilestonePendingPage';
+import { PredictionsPage } from './pages/PredictionsPage';
 import type { SerializedMatch } from './types/api';
 
 interface ParsedRoute {
@@ -306,21 +308,31 @@ function AppContent() {
       ) : null}
 
       {route.navId === 'predictions' ? (
-        <MilestonePendingPage
-          icon="bolt"
-          title="Over Predictions"
-          milestoneLabel="Milestone 4"
-          description="Over-by-over run bucket predictions (0–5, 6–10, 11+) will be connected once the Milestone 4 backend routes are built."
+        <PredictionsPage
+          matchId={activeMatchId ?? 'demo'}
+          stream={stream}
+          connectionStatus={connectionStatus}
+          matchesLoading={matchesLoading}
+          matchesError={matchesError}
+          onRetryMatches={() => void loadMatches()}
+          user={user}
+          token={token}
+          onSignInClick={() => openAuthModal('login')}
           onGoToMatch={() => navigate(`/matches/${encodeURIComponent(activeMatchId ?? 'demo')}`)}
+          onGoToLeaderboard={() => navigate('/leaderboard')}
         />
       ) : null}
 
       {route.navId === 'leaderboard' ? (
-        <MilestonePendingPage
-          icon="leaderboard"
-          title="Leaderboard"
-          milestoneLabel="Milestone 4"
-          description="Live prediction standings will appear here once the Milestone 4 leaderboard endpoint and scoring updates are built."
+        <LeaderboardPage
+          matchId={activeMatchId ?? 'demo'}
+          stream={stream}
+          connectionStatus={connectionStatus}
+          matchesLoading={matchesLoading}
+          matchesError={matchesError}
+          onRetryMatches={() => void loadMatches()}
+          user={user}
+          onGoToPredictions={() => navigate('/predictions')}
           onGoToMatch={() => navigate(`/matches/${encodeURIComponent(activeMatchId ?? 'demo')}`)}
         />
       ) : null}

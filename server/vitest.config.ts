@@ -5,7 +5,10 @@ export default defineConfig({
     environment: 'node',
     testTimeout: 30000,
     hookTimeout: 60000,
+    // Each contract file starts its own mongod; running them in parallel made timing tests flaky.
+    fileParallelism: false,
     env: {
+      MONGOMS_VERSION: process.env.MONGOMS_VERSION ?? '8.2.6',
       MONGO_URI: 'mongodb://127.0.0.1:27017/krikbuzz-test',
     },
   },

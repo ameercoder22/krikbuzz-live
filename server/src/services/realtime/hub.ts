@@ -1,7 +1,18 @@
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
+import { env } from '../../config/env.js';
 import { Match, type IMatch } from '../../models/Match.js';
 import { Ball, type IBall } from '../../models/Ball.js';
+import { computeOpenPrediction } from '../scoring.js';
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  name: string;
+  points: number;
+  correct: number;
+  total: number;
+}
 
 export const REPLAY_BATCH_SIZE = 50;
 export const REPLAY_TIMEOUT_MS = 30_000;
@@ -50,7 +61,7 @@ export type ServerWsMessage =
       type: 'leaderboard';
       matchId: string;
       cycle: number;
-      entries: Array<{ userId: string; name: string; points: number }>;
+      entries: LeaderboardEntry[];
     }
   | {
       type: 'commentary';
@@ -98,6 +109,7 @@ export function serializeMatch(m: IMatch) {
     bowlerStats: m.bowlerStats,
     target: m.target,
     oldestRetainedSeq: m.oldestRetainedSeq,
+    openPrediction: computeOpenPrediction(m, env.INNINGS_MAX_OVERS),
     updatedAt: m.updatedAt,
   };
 }

@@ -127,6 +127,47 @@ export function computePredictionPoints(predicted: PredictionBucket, actualRuns:
   return 0;
 }
 
+export interface OpenPredictionWindow {
+  cycle: number;
+  innings: 1 | 2;
+  over: number;
+}
+
+export function computeOpenPrediction(
+  state: Pick<IMatch, 'cycle' | 'innings' | 'over' | 'legalBallsInOver' | 'currentOverRuns'>,
+  maxOvers: number,
+  hasBallInCurrentOver?: boolean
+): OpenPredictionWindow {
+  const ballBowled =
+    hasBallInCurrentOver ?? (state.legalBallsInOver > 0 || state.currentOverRuns > 0);
+  if (!ballBowled) {
+    return {
+      cycle: state.cycle,
+      innings: state.innings,
+      over: state.over,
+    };
+  }
+  if (state.over < maxOvers) {
+    return {
+      cycle: state.cycle,
+      innings: state.innings,
+      over: state.over + 1,
+    };
+  }
+  if (state.innings === 1) {
+    return {
+      cycle: state.cycle,
+      innings: 2,
+      over: 1,
+    };
+  }
+  return {
+    cycle: state.cycle + 1,
+    innings: 1,
+    over: 1,
+  };
+}
+
 export function createFreshCycleState(
   prev: Pick<MatchSnapshot, '_id' | 'title' | 'teamA' | 'teamB' | 'seq' | 'oldestRetainedSeq'>,
   cycle: number

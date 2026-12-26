@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import { env } from '../config/env.js';
 import { User } from '../models/User.js';
 import { Match } from '../models/Match.js';
+import { Prediction } from '../models/Prediction.js';
 import {
   SimulationRequest,
   ensureDurableSimulationRequestIndexes,
@@ -130,5 +131,6 @@ export async function seedInitialData(adminOptions?: SeedAdminOptions): Promise<
   }
   await ensureDurableSimulationRequestIndexes();
   await SimulationRequest.createIndexes();
+  await Prediction.createIndexes();
   await seedDemoMatch();
 }
