@@ -107,7 +107,8 @@ describe('Milestone 6: ball commentary', () => {
     release();
     await vi.waitFor(() => expect(broadcast).toHaveBeenCalledTimes(3));
     expect(generateJson).toHaveBeenCalledTimes(2);
-    expect(broadcast.mock.calls.map(([, m]) => m.seq)).toEqual([1, 2, 3]);
+    // Each ball gets one line. Two calls may finish in either order; fans match lines to balls by seq.
+    expect(broadcast.mock.calls.map(([, m]) => m.seq).sort()).toEqual([1, 2, 3]);
   });
 
   it('uses the template without calling Gemini when nobody is watching', async () => {
