@@ -80,3 +80,44 @@ Results
 
 PASS (2026-12-26T20:01:10.864Z)
 ```
+
+### Run 3: 20 balls, final version with chat and AI, 27 Dec 2026 02:15 IST
+
+```text
+Krikbuzz Live load test
+Started:  2026-12-26T20:45:32.874Z
+Target:   wss://krikbuzz-live-3o4z.onrender.com/ws (match "demo")
+Clients:  50, balls: 20, limit: 1000 ms
+
+Service healthy after 1138 ms
+Latest seq is 39080; estimated server clock offset 64 ms
+50 clients connected and live
+Measuring seq 39081..39100
+
+Dropped 5 clients at seq 39086, 39086, 39086, 39086, 39086
+Reconnected with last seq: 20/20 missed balls replayed in order before live
+
+Results
+  Deliveries:            1000/1000 (every seq, every client)
+  Spread across clients: p50 22 ms, p95 115 ms, max 278 ms
+  Age vs server stamp:   p50 268 ms, p95 386 ms, max 457 ms (approximate, +/- 500 ms clock error)
+  Gap between balls:     p50 2868 ms, max 3042 ms
+  Reconnect replay:      20/20 missed balls recovered
+  Problems:              0
+
+PASS (2026-12-26T20:46:37.881Z)
+```
+
+### A failed run, and why
+
+One run at 02:06 IST failed: all 1,000 deliveries arrived, but two balls had a spread of 1,021 ms and
+2,252 ms. The laptop running the 50 clients was also installing and building the project at the time.
+The same test run alone minutes later passed (404 ms maximum). The likely cause is the busy
+laptop, so close heavy programs before measuring.
+
+## During a deploy
+
+Three deploys were watched, two of them with a client that stayed connected and reconnected by itself.
+The match paused for about 80, 20 and 20 seconds while the new process took over, then continued with the next `seq` and no missing balls. The
+old connection closed without the server's goodbye message, so the old process probably did not shut
+down cleanly and the new one had to wait for its 15 second lease to run out.
