@@ -42,14 +42,35 @@ const PLAYERS = [
 
 const surname = (name: string) => name.split(' ').at(-1)!.toLowerCase();
 
+/** Lower-case words, without endings such as the 's in "Kohli's". Numbers count as words. */
+function wordsIn(question: string): string[] {
+  return question.toLowerCase().replace(/['\u2019](?:s|re|ve|d|m|ll)\b/g, '').match(/[a-z0-9]+/g) ?? [];
+}
+
+// Every word the keyword fallback understands, including a little Hinglish.
+const KNOWN_WORDS = new Set(
+  `a an the this that is are was were be been has have had do does did can could will would you u i we me us it they them
+  their there and or of for in on at by to from with so far now right current currently today please pls hey hi
+  tell show give say get got what whats which who whos whose how hows many much when where
+  score scores scored scoring scorer scorers scorecard total run runs rate rr crr per over overs ball balls bowled faced
+  wicket wickets fallen fell down lost out dismissed dismissal taken took taker figures economy conceded
+  target chase chasing need needs needed require required win winning lead leading
+  top highest best most batter batters batsman batsmen batting bat bowler bowlers bowling bowl striker strike crease playing
+  boundary boundaries four fours six sixes 4s 6s hit made make doing going happened happening latest last previous recent completed
+  live match game innings inning team teams side india indian australia australian aussies ind aus
+  kya hai hain kitna kitne kitni ka ke ki ko kaun kon kisne abhi tak hua hue hui lage laga gaye gaya mare bana banaye batao raha rahe`
+    .split(/\s+/)
+);
+
 /** Players whose surname is in the question. "K. Yadav" and "Kuldeep Yadav" both mean K. Yadav. */
 export function findPlayers(question: string): string[] {
-  const words: string[] = question.toLowerCase().match(/[a-z]+/g) ?? [];
+  const words = wordsIn(question);
   const matches = PLAYERS.filter((p) => words.includes(surname(p)));
   if (matches.length < 2) return matches;
   const byInitial = matches.filter((p) => {
     const before = words[words.indexOf(surname(p)) - 1];
-    return before?.startsWith(p[0].toLowerCase());
+    // "Show Yadav" is not a first name, although it starts with S.
+    return before?.startsWith(p[0].toLowerCase()) && !KNOWN_WORDS.has(before);
   });
   return byInitial.length > 0 ? byInitial : matches;
 }
@@ -77,6 +98,17 @@ export function matchKeywords(question: string): AskChoice {
   // Two different players named, or a shared surname: guessing could answer about the wrong one.
   if (players.length > 1) return { intent: 'unsupported', player: null };
   const [player] = players;
+
+  // An unknown word may be a player who is not in this match, or a limit such as "over 2" that
+  // these rules cannot apply. Refusing is better than answering a different question.
+  const words = wordsIn(q);
+  const at = player ? words.indexOf(surname(player)) : -1;
+  const isPlayerName = (word: string, i: number) =>
+    i === at || (i === at - 1 && word.startsWith(player[0].toLowerCase()));
+  if (words.some((word, i) => !KNOWN_WORDS.has(word) && !isPlayerName(word, i))) {
+    return { intent: 'unsupported', player: null };
+  }
+
   if (player) {
     if (/\b(?:wickets?|bowl\w*|figures|economy|conceded|overs)\b/.test(q)) return { intent: 'bowler_figures', player };
     if (/\b(?:boundar(?:y|ies)|fours?|sixes|six|4s|6s)\b/.test(q)) return { intent: 'boundaries', player };

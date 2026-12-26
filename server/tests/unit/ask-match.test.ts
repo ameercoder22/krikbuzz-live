@@ -124,6 +124,18 @@ describe('keyword fallback', () => {
     ['How many runs did Kuldeep Yadav make?', 'batter_runs', 'K. Yadav'],
     ['How many runs did Yadav make?', 'unsupported', null],
     ['Do you like pizza?', 'unsupported', null],
+    // A word it does not know may be a player or a limit it cannot apply, so it refuses.
+    ['How many runs has Dhoni scored?', 'unsupported', null],
+    ['dhoni runs', 'unsupported', null],
+    ['What was the score after over 2?', 'unsupported', null],
+    ['How many runs came in the first over?', 'unsupported', null],
+    ['How many runs did Kohli make in over 2?', 'unsupported', null],
+    ["Show Yadav's runs", 'unsupported', null],
+    ["Who's Yadav and how many runs has he made?", 'unsupported', null],
+    ["What is Virat Kohli's score?", 'batter_runs', 'V. Kohli'],
+    ['kitne sixes lage?', 'boundaries', null],
+    ["What is India's score right now?", 'score', null],
+    ['How many 4s and 6s so far?', 'boundaries', null],
   ])('%s -> %s', (question, intent, player) => {
     expect(matchKeywords(question)).toEqual({ intent, player });
   });
