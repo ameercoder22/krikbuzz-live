@@ -33,3 +33,22 @@ Log of AI-assisted work, verification, and issues caught/fixed.
 - **Older prediction fetch can replace newer state:** Deferred because prediction fetches are short single-user reads that converge on the next refresh, and adding request-sequence bookkeeping was kept out of this minimal fix.
 - **Stale response after sign-out and sign-in:** Deferred because switching accounts resets the user/token dependencies and aborts the main effect; a broader epoch guard is unnecessary for the current milestone scope.
 - **`cycle` is not sent with a prediction:** Deferred intentionally to match the brief's API contract (`{ innings, over, bucket }`), where the server always owns and assigns `cycle` to prevent spoofing.
+
+## Load test, chat and AI features
+- **AI wrote:** the load-test script, chat routes and panel, moderation, the Gemini client, commentary queue, "Ask the match", their tests, and these docs.
+- **How it was checked:** typecheck, build and all tests before each merge (193 server and 85 client tests at the end), browser checks on desktop and mobile sizes, and trial runs against the real Gemini API. Tests themselves never call Gemini.
+- **What broke and was fixed:**
+  1. `gemini-2.5-flash-lite` returned 404 for a new API key. The default is now `gemini-3.5-flash-lite`, and an unknown model falls back to it.
+  2. One AI call per ball hit the free limit of 15 calls a minute. Waiting balls now share a call, and commentary uses a separate model so it cannot slow down chat or questions.
+  3. The real model wrote "caught behind" when the data only said "caught". The prompt was tightened and the line check now rejects field positions.
+  4. The live site then showed "into the covers", also not in the data. A failing test was added and the check widened.
+  5. In the live contract check, Gemini timed out and a subtle insult was accepted. Moderation now asks a second model before relying on the blocklist. The next live check blocked it.
+  6. Gemini sometimes returned 503. Templates, keyword matching and the local blocklist cover it.
+  7. Two timing tests were flaky when several test databases ran together. Server test files now run one at a time.
+  8. A new test copied a Mongoose document with `...` and lost its fields, the same mistake as in Milestone 2. Fixed with `.toObject()`.
+- **Decisions that differ from the first plan:**
+  - Commentary is batched instead of one job per ball, because of the free limit.
+  - If both AI moderation models are unavailable, the blocklist decides alone, instead of refusing all messages with 503.
+  - A small "ball committed" hook was added to `simulator.ts`. Scoring and transactions were not changed.
+- **CodeRabbit:** no review was posted for PRs #4, #5, #6, #7 or #8 before merging, so there were no findings to handle or defer.
+- **Deferred:** the pause during a deploy (the old process does not release its lease); rate limits for login and sign-up; Redis for a second instance; wicket and innings summaries.
