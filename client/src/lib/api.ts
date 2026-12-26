@@ -1,4 +1,5 @@
 import type {
+  AskResponse,
   AuthResponse,
   BallsResponse,
   ChatHistoryResponse,
@@ -169,6 +170,19 @@ export function fetchLeaderboard(
   const safeId = encodeURIComponent(matchId);
   return requestJson<LeaderboardResponse>(`/api/matches/${safeId}/leaderboard`, {
     signal,
+  });
+}
+
+export function askMatch(
+  matchId: string,
+  question: string,
+  token: string | null
+): Promise<AskResponse> {
+  const safeId = encodeURIComponent(matchId);
+  return requestJson<AskResponse>(`/api/matches/${safeId}/ask`, {
+    method: 'POST',
+    body: { question },
+    token,
   });
 }
 

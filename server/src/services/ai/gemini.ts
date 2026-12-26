@@ -28,12 +28,17 @@ export interface GeminiJsonRequest<T> {
   temperature?: number;
 }
 
-let activeModel = env.GEMINI_MODEL;
-let cooldownUntil = 0;
+const missingModels = new Set<string>();
+const cooldownUntil = new Map<string, number>();
 
 export function resetGeminiState(): void {
-  activeModel = env.GEMINI_MODEL;
-  cooldownUntil = 0;
+  missingModels.clear();
+  cooldownUntil.clear();
+}
+
+function modelFor(purpose: AiPurpose): string {
+  const configured = purpose === 'commentary' ? env.GEMINI_COMMENTARY_MODEL : env.GEMINI_MODEL;
+  return missingModels.has(configured) ? DEFAULT_GEMINI_MODEL : configured;
 }
 
 export function isGeminiConfigured(): boolean {
@@ -56,7 +61,8 @@ function post(model: string, body: string, signal: AbortSignal): Promise<Respons
  */
 export async function generateJson<T>(req: GeminiJsonRequest<T>): Promise<T> {
   if (!isGeminiConfigured()) throw new AiUnavailableError('no API key configured');
-  if (Date.now() < cooldownUntil) throw new AiUnavailableError('cooling down after a rate limit');
+  let model = modelFor(req.purpose);
+  if (Date.now() < (cooldownUntil.get(model) ?? 0)) throw new AiUnavailableError('cooling down after a rate limit');
   if (!(await takeDailyBudget(req.purpose))) {
     throw new AiUnavailableError(`daily ${req.purpose} cap reached`);
   }
@@ -75,14 +81,15 @@ export async function generateJson<T>(req: GeminiJsonRequest<T>): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
   try {
-    let res = await post(activeModel, body, controller.signal);
-    if (res.status === 404 && activeModel !== DEFAULT_GEMINI_MODEL) {
-      console.warn(`Gemini model "${activeModel}" not found; using "${DEFAULT_GEMINI_MODEL}"`);
-      activeModel = DEFAULT_GEMINI_MODEL;
-      res = await post(activeModel, body, controller.signal);
+    let res = await post(model, body, controller.signal);
+    if (res.status === 404 && model !== DEFAULT_GEMINI_MODEL) {
+      console.warn(`Gemini model "${model}" not found; using "${DEFAULT_GEMINI_MODEL}"`);
+      missingModels.add(model);
+      model = DEFAULT_GEMINI_MODEL;
+      res = await post(model, body, controller.signal);
     }
     if (res.status === 429) {
-      cooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+      cooldownUntil.set(model, Date.now() + RATE_LIMIT_COOLDOWN_MS);
     }
     if (!res.ok) throw new AiUnavailableError(`HTTP ${res.status}`);
 

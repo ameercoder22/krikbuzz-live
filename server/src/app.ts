@@ -5,6 +5,7 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import cors from 'cors';
 import { healthRouter } from './routes/health.js';
 import { authRouter } from './routes/auth.js';
+import { askRouter } from './routes/ask.js';
 import { chatRouter } from './routes/chat.js';
 import { matchesRouter } from './routes/matches.js';
 
@@ -25,6 +26,7 @@ export function createApp(
   app.use('/api/auth', authRouter);
   app.use('/api/matches', matchesRouter);
   app.use('/api/matches', chatRouter);
+  app.use('/api/matches', askRouter);
 
   if (configureRoutes) {
     configureRoutes(app);

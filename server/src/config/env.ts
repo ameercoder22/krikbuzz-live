@@ -13,6 +13,8 @@ const DEV_ADMIN_PASSWORD_DEFAULT = 'admin123456';
 
 /** gemini-2.5-flash-lite returns 404 for new API keys, so this is the default and the fallback. */
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+/** A different model, because Google counts free-tier limits per model. */
+export const DEFAULT_GEMINI_COMMENTARY_MODEL = 'gemini-3.1-flash-lite';
 
 const JWT_EXPIRES_IN_PATTERN =
   /^((?:\d+(?:\.\d+)?)|(?:\.\d+))\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|y|yr|yrs|year|years)?$/i;
@@ -80,6 +82,11 @@ const envSchema = z.object({
     .trim()
     .optional()
     .transform((v) => v || DEFAULT_GEMINI_MODEL),
+  GEMINI_COMMENTARY_MODEL: z
+    .string()
+    .trim()
+    .optional()
+    .transform((v) => v || DEFAULT_GEMINI_COMMENTARY_MODEL),
   GEMINI_COMMENTARY_DAILY_CAP: z.coerce.number().int().nonnegative().default(500),
   GEMINI_QA_DAILY_CAP: z.coerce.number().int().nonnegative().default(200),
   GEMINI_MODERATION_DAILY_CAP: z.coerce.number().int().nonnegative().default(500),
