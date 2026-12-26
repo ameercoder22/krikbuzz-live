@@ -165,6 +165,24 @@ export interface LeaderboardResponse {
   entries: LeaderboardEntry[];
 }
 
+export interface SerializedChatMessage {
+  type: 'chat';
+  matchId: string;
+  id: string;
+  userId: string;
+  userName: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface ChatHistoryResponse {
+  messages: SerializedChatMessage[];
+}
+
+export interface SendChatResponse {
+  message: SerializedChatMessage;
+}
+
 export type ServerWsMessage =
   | SerializedBall
   | {
@@ -192,15 +210,7 @@ export type ServerWsMessage =
       seq: number;
       commentary: string;
     }
-  | {
-      type: 'chat';
-      matchId: string;
-      id: string;
-      userId: string;
-      userName: string;
-      text: string;
-      createdAt: string;
-    }
+  | SerializedChatMessage
   | {
       type: 'live';
       matchId: string;
