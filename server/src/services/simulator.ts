@@ -31,6 +31,14 @@ import {
   type MatchHub,
 } from './realtime/hub.js';
 
+/** Called once per ball after it is saved and broadcast. Must return at once and never block. */
+export type BallCommittedListener = (ball: IBall, match: IMatch) => void;
+let ballCommittedListener: BallCommittedListener | null = null;
+
+export function setBallCommittedListener(listener: BallCommittedListener | null): void {
+  ballCommittedListener = listener;
+}
+
 const MAX_TX_RETRIES = 3;
 const MAX_COMMIT_RETRIES = 3;
 const MAX_VERIFY_RETRIES = 3;
@@ -647,6 +655,12 @@ export async function executeBallTransaction(
       // Ball delivery is already durably committed; isolate post-commit leaderboard errors
       console.error('Post-commit leaderboard refresh/broadcast error:', err);
     }
+  }
+
+  try {
+    ballCommittedListener?.(savedBall, updatedMatch);
+  } catch (err) {
+    console.error('Ball listener error:', err);
   }
 
   return { ball: savedBall, match: updatedMatch };

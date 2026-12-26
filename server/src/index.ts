@@ -4,10 +4,12 @@ import { env } from './config/env.js';
 import { connectDb, disconnectDb } from './db/connect.js';
 import { seedInitialData } from './db/seed.js';
 import { createApp } from './app.js';
+import { backfillCommentary, commentaryQueue } from './services/ai/commentary.js';
 import { matchHub } from './services/realtime/hub.js';
 import {
   demoSimulator,
   reconcileOnStartup,
+  setBallCommittedListener,
   startDemoSimulator,
   stopDemoSimulator,
 } from './services/simulator.js';
@@ -18,6 +20,9 @@ async function main() {
   await connectDb(env.MONGO_URI);
   await seedInitialData();
   await reconcileOnStartup('demo', demoSimulator);
+
+  setBallCommittedListener((ball, match) => commentaryQueue.enqueue(ball, match));
+  await backfillCommentary('demo');
 
   const app = createApp();
   const server = http.createServer(app);
@@ -42,6 +47,7 @@ async function main() {
 
     try {
       stopDemoSimulator();
+      await commentaryQueue.stop();
       await demoSimulator.release().catch((err) => {
         console.error('Error releasing simulator lease during shutdown:', err);
       });
