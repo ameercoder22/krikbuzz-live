@@ -210,8 +210,10 @@ node scripts/load-test.mjs        # 50 clients against the live site, about a mi
 Server tests use a real in-memory MongoDB replica set, so transactions are tested for real. Gemini is
 mocked and no test calls it. The first run may download the MongoDB binary.
 
-**Load test:** 50 clients on the live link received every ball. The slowest gap between the first and last
-client was 406 ms, against a 1,000 ms limit. Full output is in [docs/LOAD_TEST.md](docs/LOAD_TEST.md).
+**Load test:** from a GitHub Actions machine, 50 clients on the live link received every ball, and the largest
+gap between the first and last client was 82 ms against a 1,000 ms limit. Runs from a laptop on weak Wi-Fi
+sometimes failed; [docs/LOAD_TEST.md](docs/LOAD_TEST.md) has the full output and how the cause was found.
+Anyone with write access can rerun it from the Actions tab.
 
 ## Deployment
 

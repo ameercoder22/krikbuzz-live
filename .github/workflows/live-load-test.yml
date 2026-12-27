@@ -1,0 +1,27 @@
+# Runs the 50-client load test against the live site from a GitHub machine, so the result does not
+# depend on anyone's home network. Start it from the Actions tab, or push to a load-test/* branch.
+name: Live load test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['load-test/**']
+
+permissions:
+  contents: read
+
+concurrency: live-load-test
+
+jobs:
+  load-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: 50 clients, 40 balls
+        run: node scripts/load-test.mjs wss://krikbuzz-live-3o4z.onrender.com/ws 50 40

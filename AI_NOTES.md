@@ -57,5 +57,6 @@ Log of AI-assisted work, verification, and issues caught/fixed.
   - *Ask panel:* text typed while waiting for an answer is cleared.
   - *Tests:* three tests depend on environment values or assert inside a mock.
   - *Lease:* sockets may stay open if a renewal errors after the lease has already expired.
+- **Load test failures traced:** runs from the laptop began to fail. Running the same test from GitHub Actions at the same moment passed, which showed the laptop's connection was at fault. Details are in docs/LOAD_TEST.md.
 - **Fixed afterwards, from the same review (tests written first):** commentary can no longer say "bowled" without a wicket, claim zero runs or a dot ball when runs were scored, name "long on" or "mid off", or call a single a boundary. Without Gemini, Ask refuses any question containing a word it does not know, so "Dhoni" or "over 2" no longer gets the team score.
 - **Deferred:** the pause during a deploy (the old process does not release its lease); rate limits for login and sign-up; Redis for a second instance; wicket and innings summaries.

@@ -34,9 +34,14 @@ Old finished cycles are deleted after an hour. The server says so with a `resync
 score, then sends what is still stored.
 
 **How do you know every ball arrives within a second?**
-I ran 50 clients against the live site. In the longest run all 2,000 deliveries arrived and the largest gap between the
-first and last client was 406 ms. Measured from the server's own timestamp, the slowest arrival was about
-773 ms, give or take half a second of clock error. All clients were on one laptop, so it is not a test of 50 real networks.
+I ran 50 clients against the live site from a GitHub machine. All 2,000 deliveries arrived and the largest gap
+between the first and last client was 82 ms. Measured from the server's own timestamp, the slowest arrival was
+under 600 ms, give or take half a second of clock error. All clients shared one machine, so it is not a test of 50 real networks.
+
+**Did a load test ever fail?**
+Yes, several times from my laptop. Stored ball times showed the server was on time, so I ran the same test from
+GitHub and from the laptop at the same moment. GitHub passed with 58 ms, the laptop failed with 1,873 ms. The
+problem was my Wi-Fi, not the app.
 
 **How is AI stopped from inventing stats?**
 For questions, the model never writes the answer. It picks from a fixed list, and code calculates the number from stored balls.
