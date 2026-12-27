@@ -6,7 +6,7 @@ in order. Fans can predict overs, chat, and ask questions that are answered only
 
 **Live:** https://krikbuzz-live-3o4z.onrender.com (Render Free: the first visit after a quiet spell can take about a minute to wake)
 
-More detail: [Architecture](docs/ARCHITECTURE.md) · [Load test](docs/LOAD_TEST.md) · [Walkthrough and Q&A](docs/WALKTHROUGH.md) · [AI notes](AI_NOTES.md) · [Brief](BRIEF.md)
+More detail: [Architecture](ARCHITECTURE.md) · [Load test](docs/LOAD_TEST.md) · [Walkthrough and Q&A](docs/WALKTHROUGH.md) · [AI usage log](AI_NOTES.md) · [Brief](BRIEF.md)
 
 ## What is built
 
@@ -21,6 +21,27 @@ More detail: [Architecture](docs/ARCHITECTURE.md) · [Load test](docs/LOAD_TEST.
 | **M7** Product quality | Responsive layout, loading, empty and error states, labelled controls and keyboard use | `client/src/` |
 
 Server paths are under `server/src/`.
+
+### Feature status
+
+| Feature | Status |
+|---|---|
+| M1 to M7 (mandatory) | Built and live |
+| G1: WebSocket hub on 2 instances with Redis | Not built; the plan is in [Scaling](#scaling-to-100000-fans-not-built) |
+| G2: AI innings summary | Not built |
+| Bonus: wicket push notifications, offline PWA, voice Ask | Not built |
+
+## Test logins
+
+- **Fan:** sign up on the live site with any name and email, and a password of at least 6 characters. No email is sent, so a made-up address works.
+- **Without an account:** the score, commentary, leaderboard, chat reading and "Ask the match" are open to everyone.
+- **Admin:** the login is not published, because this repository is public. Reviewers can ask the owner for it.
+  To try admin rights locally, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env`; that account is created on start.
+
+## AI usage
+
+AI coding assistants helped write the code, tests and documents. [AI_NOTES.md](AI_NOTES.md) is the log:
+what was written, how it was checked, and what broke and was fixed.
 
 ## Architecture
 

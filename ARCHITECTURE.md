@@ -2,6 +2,117 @@
 
 How the parts that must not go wrong work, and why. Paths are under `server/src/`.
 
+Contents: [Overview](#overview) · [Data model](#data-model) · [Trade-offs](#trade-offs) · then each critical part in detail.
+
+## Overview
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    UI[React client]
+  end
+  subgraph Render["One Render instance (Node)"]
+    API[Express REST API]
+    HUB[WebSocket hub]
+    SIM[Ball simulator]
+    COM[Commentary queue]
+  end
+  DB[(MongoDB Atlas)]
+  AI[Gemini API]
+
+  UI -- REST --> API
+  UI <-- "/ws?matchId&since" --> HUB
+  SIM -- "one transaction per ball" --> DB
+  SIM -- "after commit" --> HUB
+  SIM -. "after broadcast, not awaited" .-> COM
+  COM -- commentary line --> DB
+  COM --> HUB
+  API --> DB
+  API -- "chat message" --> HUB
+  HUB -- "replay missed balls" --> DB
+  COM --> AI
+  API -- "moderation, question intent" --> AI
+```
+
+One Node process serves the API, the WebSocket and the built React app. MongoDB is the source of truth;
+the hub only passes on what is already saved.
+
+## Data model
+
+```mermaid
+erDiagram
+  USERS ||--o{ PREDICTIONS : makes
+  USERS ||--o{ CHATMESSAGES : writes
+  MATCHES ||--o{ BALLS : has
+  MATCHES ||--o{ PREDICTIONS : has
+  MATCHES ||--o{ CHATMESSAGES : has
+  MATCHES ||--o| SIMULATORLEASES : "bowled under"
+  MATCHES ||--o{ SIMULATIONREQUESTS : "admin receipts"
+  USERS {
+    string email UK
+    string passwordHash
+    string role "fan or admin"
+    number tokenVersion
+  }
+  MATCHES {
+    string _id PK "demo"
+    number seq "latest ball"
+    number cycle "match number"
+    number innings
+    number oldestRetainedSeq
+  }
+  BALLS {
+    string matchId
+    number seq "unique per match"
+    number batterRuns
+    number extraRuns
+    boolean legal
+    string commentary
+  }
+  PREDICTIONS {
+    ObjectId userId
+    number cycle
+    number innings
+    number over
+    string bucket "0-5, 6-10, 11+"
+    number points
+  }
+  CHATMESSAGES {
+    ObjectId userId
+    string userName
+    string text
+  }
+  SIMULATORLEASES {
+    string ownerId
+    number fencingToken
+    date expiresAt
+  }
+  SIMULATIONREQUESTS {
+    string requestId "unique per match"
+    number ballSeq
+  }
+```
+
+Only the main fields are shown. `aiusages` stands alone and counts AI calls per purpose per day.
+
+- `seq` orders everything. The unique index on `(matchId, seq)` means a ball cannot be stored twice.
+- A unique index on user, match, cycle, innings and over allows one prediction per fan per over.
+- The match document holds the running score, so a new visitor needs one read, not a sum over all balls.
+- MongoDB does not enforce the links between collections; the server code does.
+
+## Trade-offs
+
+| Choice | What it gives | What it costs |
+|---|---|---|
+| One process, with locks and rooms in memory | Simple, free to host, easy to reason about | Cannot run a second instance yet; limits reset on restart |
+| Save each ball in a transaction, then broadcast | Fans never see a ball that was rolled back | Each ball waits for the database, so the gap is a little longer than `BALL_INTERVAL_MS` |
+| Keep finished matches for one hour | Fits the free database | A fan away for longer gets a `resync`, not every old ball |
+| Lease with a fencing token | Two processes never both bowl during a deploy | The match can pause for about 20 seconds |
+| Commentary arrives after the ball | A slow or failed AI call never delays the match | The line can appear later than the ball, or be a template |
+| Ask uses fixed question types | Numbers always come from code, so none are invented | Questions outside the list are refused |
+| Blocklist first, then Gemini, for chat | Clear abuse is blocked at once; subtle abuse is caught too | A message waits for the AI check; if Gemini is down only the blocklist protects chat |
+| Free AI models with daily caps | No cost | After the cap, commentary uses templates |
+
 ## One ball, start to finish
 
 `executeBallTransaction` in `services/simulator.ts` does this for each ball:
