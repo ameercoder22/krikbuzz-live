@@ -25,7 +25,8 @@ The exit code is 0 only if every check passes.
 
 ## Results
 
-All clients ran on one laptop in India against the Render Free instance.
+Runs 1 to 3 used 50 clients on one laptop in India. Run 4 used a GitHub Actions machine, so it does not
+depend on a home network. All ran against the Render Free instance.
 
 ### Run 1: 40 balls, 27 Dec 2026 01:23 IST
 
@@ -108,7 +109,50 @@ Results
 PASS (2026-12-26T20:46:37.881Z)
 ```
 
-### A failed run, and why
+### Run 4: 40 balls from GitHub Actions, 27 Dec 2026 14:06 IST
+
+Started by [.github/workflows/live-load-test.yml](../.github/workflows/live-load-test.yml). An earlier run
+the same way, at 14:03 IST, also passed (2,000/2,000 deliveries, 82 ms maximum spread).
+
+```text
+Krikbuzz Live load test
+Started:  2026-12-27T08:36:36.759Z
+Target:   wss://krikbuzz-live-3o4z.onrender.com/ws (match "demo")
+Clients:  50, balls: 40, limit: 1000 ms
+
+Service healthy after 383 ms
+Latest seq is 54030; estimated server clock offset 84 ms
+50 clients connected and live
+Measuring seq 54032..54071
+
+Dropped 5 clients at seq 54042, 54042, 54042, 54042, 54042
+Reconnected with last seq: 20/20 missed balls replayed in order before live
+
+Results
+  Deliveries:            2000/2000 (every seq, every client)
+  Spread across clients: p50 8 ms, p95 14 ms, max 58 ms
+  Age vs server stamp:   p50 432 ms, p95 504 ms, max 575 ms (approximate, +/- 500 ms clock error)
+  Gap between balls:     p50 2842 ms, max 3039 ms
+  Reconnect replay:      20/20 missed balls recovered
+  Problems:              0
+
+PASS (2026-12-27T08:38:39.797Z)
+```
+
+### Failed runs from the laptop, and why
+
+From about 02:34 IST on 27 Dec, most runs from the laptop failed, with spreads up to 2,672 ms, some
+closed sockets and one HTTP 520 error. To find the cause:
+
+- The stored ball timestamps stayed regular, so the server kept bowling on time.
+- The laptop's TCP retransmission rate was about 2%, on 2.4 GHz Wi-Fi.
+- The laptop and GitHub ran the same test **at the same moment** (14:06 IST). GitHub passed with a 58 ms
+  maximum spread; the laptop failed with 1,873 ms.
+
+So these failures came from the laptop's connection, not the server. A fan on a poor connection will
+also see late balls; reconnect replay makes sure none are lost.
+
+### An earlier failed run
 
 One run at 02:06 IST failed: all 1,000 deliveries arrived, but two balls had a spread of 1,021 ms and
 2,252 ms. The laptop running the 50 clients was also installing and building the project at the time.
