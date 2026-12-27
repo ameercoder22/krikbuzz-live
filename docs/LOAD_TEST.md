@@ -150,7 +150,7 @@ closed sockets and one HTTP 520 error. To find the cause:
   maximum spread; the laptop failed with 1,873 ms.
 
 So these failures came from the laptop's connection, not the server. A fan on a poor connection will
-also see late balls; reconnect replay makes sure none are lost.
+also see late balls. After a reconnect, replay sends every missed ball that is still stored.
 
 ### An earlier failed run
 
